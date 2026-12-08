@@ -1,0 +1,422 @@
+import asyncio
+import json
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any
+
+import httpx
+import numpy as np
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
+
+try:
+    import mlx_whisper
+except ImportError:
+    mlx_whisper = None
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
+OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
+
+SAMPLE_RATE = 16000
+VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.010"))
+SILENCE_DURATION_SEC = 0.65
+INTERIM_INTERVAL_SEC = 1.3
+MAX_CHUNK_SEC = 7.0
+MIN_SPEECH_SEC = 0.35
+
+PREFERRED_OLLAMA_PREFIXES = (
+    "gemma3",
+    "qwen3",
+    "qwen2.5",
+    "exaone",
+    "gemma2",
+    "llama3",
+)
+
+# Whisper가 무음/배경음에서 자주 만들어내는 대표 환각 문구 패턴
+HALLUCINATION_PATTERNS = (
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "subscribe to my channel",
+    "subtitles by",
+    "amara.org",
+    "시청해 주셔서 감사합니다",
+    "구독과 좋아요",
+    "mbc 뉴스",
+    "ご視聴ありがとうございました",
+)
+
+app = FastAPI(title="Local Mac Caption Server")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+whisper_lock = asyncio.Lock()
+http_client: httpx.AsyncClient | None = None
+
+
+@app.on_event("startup")
+async def on_startup() -> None:
+    global http_client
+    http_client = httpx.AsyncClient(timeout=15.0)
+
+
+@app.on_event("shutdown")
+async def on_shutdown() -> None:
+    if http_client is not None:
+        await http_client.aclose()
+
+
+def _serve_static(filename: str) -> Response:
+    path = BASE_DIR / filename
+    if not path.is_file():
+        return JSONResponse({"error": f"{filename} not found"}, status_code=404)
+    return FileResponse(path)
+
+
+@app.get("/", response_model=None)
+async def serve_root() -> Response:
+    return _serve_static("index.html")
+
+
+@app.get("/index.html", response_model=None)
+async def serve_index() -> Response:
+    return _serve_static("index.html")
+
+
+@app.get("/manifest.json", response_model=None)
+async def serve_manifest() -> Response:
+    return _serve_static("manifest.json")
+
+
+@app.get("/icon-180.png", response_model=None)
+async def serve_icon_180() -> Response:
+    return _serve_static("icon-180.png")
+
+
+@app.get("/icon-192.png", response_model=None)
+async def serve_icon_192() -> Response:
+    return _serve_static("icon-192.png")
+
+
+@app.get("/icon-512.png", response_model=None)
+async def serve_icon_512() -> Response:
+    return _serve_static("icon-512.png")
+
+
+async def fetch_ollama_tags() -> tuple[bool, list[str]]:
+    if http_client is None:
+        return False, []
+    try:
+        resp = await http_client.get(f"{OLLAMA_URL}/api/tags", timeout=3.0)
+        resp.raise_for_status()
+        data = resp.json()
+        models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+        return True, models
+    except Exception:
+        return False, []
+
+
+async def detect_ollama_model(preferred: str = "") -> tuple[bool, str, list[str]]:
+    connected, models = await fetch_ollama_tags()
+    if not connected:
+        return False, preferred or OLLAMA_MODEL_ENV, []
+
+    if preferred:
+        if preferred in models:
+            return True, preferred, models
+        for m in models:
+            if m.startswith(preferred):
+                return True, m, models
+
+    if OLLAMA_MODEL_ENV:
+        if OLLAMA_MODEL_ENV in models:
+            return True, OLLAMA_MODEL_ENV, models
+        for m in models:
+            if m.startswith(OLLAMA_MODEL_ENV):
+                return True, m, models
+
+    chat_models = [m for m in models if "embed" not in m.lower()]
+    candidates = chat_models or models
+
+    for keyword in PREFERRED_OLLAMA_PREFIXES:
+        for m in candidates:
+            if keyword in m.lower():
+                return True, m, models
+
+    return True, (candidates[0] if candidates else ""), models
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    connected, selected_model, models = await detect_ollama_model()
+    return {
+        "status": "ok",
+        "whisperModel": WHISPER_MODEL,
+        "whisperAvailable": mlx_whisper is not None,
+        "ollamaConnected": connected,
+        "ollamaModel": selected_model,
+        "ollamaModels": models,
+    }
+
+
+def _normalize_whisper_lang(src_lang: str) -> str | None:
+    if not src_lang:
+        return None
+    code = src_lang.split("-", 1)[0].strip().lower()
+    return code or None
+
+
+def _is_hallucination(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return True
+    if not re.search(r"[\w가-힣ぁ-んァ-ヶ一-龥]", cleaned):
+        return True
+    lower = cleaned.lower().strip(".!?, ")
+    for pat in HALLUCINATION_PATTERNS:
+        if pat in lower:
+            return True
+    # 동일 구두점/단어 과도 반복 필터
+    tokens = lower.split()
+    if len(tokens) >= 6 and len(set(tokens)) <= 2:
+        return True
+    return False
+
+
+def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
+    if mlx_whisper is None:
+        raise RuntimeError("mlx_whisper 패키지가 설치되어 있지 않습니다.")
+    kwargs: dict[str, Any] = {
+        "path_or_hf_repo": WHISPER_MODEL,
+        "condition_on_previous_text": False,
+        "verbose": False,
+    }
+    if lang_code:
+        kwargs["language"] = lang_code
+    result = mlx_whisper.transcribe(audio_f32, **kwargs)
+    return (result.get("text") or "").strip()
+
+
+async def translate_to_korean(
+    text: str,
+    src_lang: str,
+    context_lines: list[str],
+    model_name: str,
+) -> tuple[str, str | None]:
+    lang_code = _normalize_whisper_lang(src_lang)
+    if lang_code == "ko":
+        return text, None
+
+    if not model_name or http_client is None:
+        return text, "Ollama 모델을 찾지 못해 원문을 그대로 표시합니다."
+
+    context_block = ""
+    if context_lines:
+        joined = "\n".join(f"- {line}" for line in context_lines[-2:])
+        context_block = f"이전 자막 맥락(참고용, 번역 결과에 포함하지 말 것):\n{joined}\n\n"
+
+    system_prompt = (
+        "당신은 실시간 영상 자막 번역가입니다. "
+        "입력된 외국어 발화를 자연스럽고 간결한 한국어 구어체 자막으로 번역하세요. "
+        "설명, 따옴표, 괄호 주석, 접두사 없이 번역문만 출력하세요."
+    )
+    user_prompt = f"{context_block}다음 대사를 한국어 자막으로 번역하세요:\n{text}"
+
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "stream": False,
+        "think": False,
+        "options": {"temperature": 0.1},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+
+    try:
+        resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
+        if resp.status_code == 400:
+            # think 필드를 지원하지 않는 구버전 Ollama 폴백
+            payload.pop("think", None)
+            resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
+        resp.raise_for_status()
+        data = resp.json()
+        translated = (data.get("message") or {}).get("content", "").strip()
+        if not translated:
+            return text, None
+        return translated, None
+    except Exception as exc:
+        return text, f"Ollama 번역 실패({type(exc).__name__}): 원문을 표시합니다."
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket) -> None:
+    await websocket.accept()
+
+    src_lang = "en-US"
+    requested_ollama_model = ""
+    ollama_connected, active_ollama_model, _ = await detect_ollama_model()
+
+    if mlx_whisper is None:
+        await websocket.send_json({
+            "type": "status",
+            "level": "error",
+            "message": "서버에 mlx-whisper가 설치되어 있지 않습니다. setup.sh를 실행해주세요.",
+        })
+    elif not ollama_connected or not active_ollama_model:
+        await websocket.send_json({
+            "type": "status",
+            "level": "warn",
+            "message": "Ollama 연결/모델을 찾지 못해 원문 자막으로 동작합니다.",
+        })
+    else:
+        await websocket.send_json({
+            "type": "status",
+            "level": "ok",
+            "message": f"로컬 맥 연결됨 (번역 모델: {active_ollama_model})",
+        })
+
+    audio_chunks: list[np.ndarray] = []
+    total_samples = 0
+    speech_detected = False
+    last_speech_time = time.monotonic()
+    last_interim_time = time.monotonic()
+    context_history: list[str] = []
+    warned_ollama = False
+
+    async def process_buffer(is_final: bool) -> None:
+        nonlocal audio_chunks, total_samples, speech_detected, last_interim_time, warned_ollama
+        nonlocal active_ollama_model, ollama_connected
+
+        if total_samples < int(SAMPLE_RATE * MIN_SPEECH_SEC):
+            if is_final:
+                audio_chunks = []
+                total_samples = 0
+                speech_detected = False
+            return
+
+        audio_f32 = np.concatenate(audio_chunks)
+        if is_final:
+            audio_chunks = []
+            total_samples = 0
+            speech_detected = False
+        else:
+            last_interim_time = time.monotonic()
+
+        lang_code = _normalize_whisper_lang(src_lang)
+        try:
+            async with whisper_lock:
+                raw_text = await asyncio.to_thread(_transcribe_sync, audio_f32, lang_code)
+        except Exception as exc:
+            await websocket.send_json({
+                "type": "status",
+                "level": "error",
+                "message": f"음성 인식 오류: {exc}",
+            })
+            return
+
+        if _is_hallucination(raw_text):
+            return
+
+        if not active_ollama_model:
+            ollama_connected, active_ollama_model, _ = await detect_ollama_model(requested_ollama_model)
+
+        translated, warn_msg = await translate_to_korean(
+            raw_text,
+            src_lang,
+            context_history,
+            active_ollama_model,
+        )
+
+        if warn_msg and not warned_ollama:
+            warned_ollama = True
+            await websocket.send_json({
+                "type": "status",
+                "level": "warn",
+                "message": warn_msg,
+            })
+
+        if is_final:
+            context_history.append(raw_text)
+            if len(context_history) > 2:
+                context_history.pop(0)
+
+        await websocket.send_json({
+            "type": "caption",
+            "text": translated,
+            "original": raw_text,
+            "isFinal": is_final,
+        })
+
+    try:
+        while True:
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+
+            if "text" in message and message["text"] is not None:
+                try:
+                    data = json.loads(message["text"])
+                except json.JSONDecodeError:
+                    continue
+
+                if data.get("type") == "config":
+                    src_lang = str(data.get("srcLang") or src_lang)
+                    requested_ollama_model = str(data.get("ollamaModel") or "").strip()
+                    ollama_connected, active_ollama_model, _ = await detect_ollama_model(
+                        requested_ollama_model
+                    )
+                    warned_ollama = False
+                continue
+
+            pcm_bytes = message.get("bytes")
+            if not pcm_bytes:
+                continue
+
+            samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            if samples.size == 0:
+                continue
+
+            rms = float(np.sqrt(np.mean(samples * samples)))
+            now = time.monotonic()
+
+            if rms >= VAD_RMS_THRESHOLD:
+                if not speech_detected:
+                    speech_detected = True
+                    last_interim_time = now
+                last_speech_time = now
+
+            if speech_detected:
+                audio_chunks.append(samples)
+                total_samples += samples.size
+                duration_sec = total_samples / SAMPLE_RATE
+
+                if duration_sec >= MAX_CHUNK_SEC:
+                    await process_buffer(is_final=True)
+                elif now - last_speech_time >= SILENCE_DURATION_SEC:
+                    await process_buffer(is_final=True)
+                elif now - last_interim_time >= INTERIM_INTERVAL_SEC and duration_sec >= MIN_SPEECH_SEC:
+                    await process_buffer(is_final=False)
+
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        try:
+            await websocket.send_json({
+                "type": "status",
+                "level": "error",
+                "message": f"서버 세션 오류: {exc}",
+            })
+        except Exception:
+            pass
