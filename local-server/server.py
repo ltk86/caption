@@ -1,4 +1,5 @@
 import asyncio
+import hmac
 import json
 import os
 import re
@@ -8,7 +9,7 @@ from typing import Any
 
 import httpx
 import numpy as np
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 
@@ -18,12 +19,13 @@ except ImportError:
     mlx_whisper = None
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+ACCESS_TOKEN_FILE = Path(__file__).resolve().parent / ".access-token"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
 
 SAMPLE_RATE = 16000
-VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.010"))
+VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.004"))
 SILENCE_DURATION_SEC = 0.65
 INTERIM_INTERVAL_SEC = 1.3
 MAX_CHUNK_SEC = 7.0
@@ -63,6 +65,20 @@ app.add_middleware(
 
 whisper_lock = asyncio.Lock()
 http_client: httpx.AsyncClient | None = None
+viewer_sockets: set[WebSocket] = set()
+
+
+async def broadcast_to_viewers(payload: dict[str, Any]) -> None:
+    if not viewer_sockets:
+        return
+    dead: list[WebSocket] = []
+    for sock in list(viewer_sockets):
+        try:
+            await sock.send_json(payload)
+        except Exception:
+            dead.append(sock)
+    for sock in dead:
+        viewer_sockets.discard(sock)
 
 
 @app.on_event("startup")
@@ -114,6 +130,11 @@ async def serve_icon_512() -> Response:
     return _serve_static("icon-512.png")
 
 
+@app.get("/pip-bg.mp4", response_model=None)
+async def serve_pip_bg() -> Response:
+    return _serve_static("pip-bg.mp4")
+
+
 async def fetch_ollama_tags() -> tuple[bool, list[str]]:
     if http_client is None:
         return False, []
@@ -157,17 +178,36 @@ async def detect_ollama_model(preferred: str = "") -> tuple[bool, str, list[str]
     return True, (candidates[0] if candidates else ""), models
 
 
-@app.get("/health")
-async def health() -> dict[str, Any]:
+def load_access_token() -> str:
+    env_token = os.getenv("CAPTION_ACCESS_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    if ACCESS_TOKEN_FILE.is_file():
+        return ACCESS_TOKEN_FILE.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def verify_token(candidate: str) -> bool:
+    expected = load_access_token()
+    if not expected:
+        return True
+    return bool(candidate) and hmac.compare_digest(candidate, expected)
+
+
+@app.get("/health", response_model=None)
+async def health(request: Request) -> Response:
+    token = request.headers.get("X-Caption-Token", "").strip() or request.query_params.get("token", "").strip()
+    if not verify_token(token):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
     connected, selected_model, models = await detect_ollama_model()
-    return {
+    return JSONResponse({
         "status": "ok",
         "whisperModel": WHISPER_MODEL,
         "whisperAvailable": mlx_whisper is not None,
         "ollamaConnected": connected,
         "ollamaModel": selected_model,
         "ollamaModels": models,
-    }
+    })
 
 
 def _normalize_whisper_lang(src_lang: str) -> str | None:
@@ -264,9 +304,76 @@ async def translate_to_korean(
 async def websocket_endpoint(websocket: WebSocket) -> None:
     await websocket.accept()
 
+    role = "duplex"
     src_lang = "en-US"
     requested_ollama_model = ""
-    ollama_connected, active_ollama_model, _ = await detect_ollama_model()
+    broadcast_announced = False
+
+    expected_token = load_access_token()
+    query_token = websocket.query_params.get("token", "").strip()
+    authenticated = not expected_token or verify_token(query_token)
+
+    if not authenticated:
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                remaining = max(0.1, deadline - time.monotonic())
+                message = await asyncio.wait_for(websocket.receive(), timeout=remaining)
+                if message.get("type") == "websocket.disconnect":
+                    return
+                if "text" in message and message["text"] is not None:
+                    try:
+                        data = json.loads(message["text"])
+                    except json.JSONDecodeError:
+                        continue
+                    candidate = str(data.get("token") or "").strip()
+                    if verify_token(candidate):
+                        authenticated = True
+                        if data.get("type") == "config":
+                            req_role = str(data.get("role") or role).strip().lower()
+                            if req_role in ("duplex", "viewer", "broadcast"):
+                                role = req_role
+                            src_lang = str(data.get("srcLang") or src_lang)
+                            requested_ollama_model = str(data.get("ollamaModel") or "").strip()
+                    break
+        except (asyncio.TimeoutError, WebSocketDisconnect):
+            pass
+
+        if not authenticated:
+            try:
+                await websocket.send_json({
+                    "type": "status",
+                    "level": "error",
+                    "message": "접속 비밀번호가 올바르지 않습니다.",
+                })
+                await websocket.close(code=4401, reason="Unauthorized")
+            except Exception:
+                pass
+            return
+
+    ollama_connected, active_ollama_model, _ = await detect_ollama_model(requested_ollama_model)
+
+    async def apply_role_transition(new_role: str) -> None:
+        nonlocal role, broadcast_announced
+        if new_role not in ("duplex", "viewer", "broadcast"):
+            return
+        if role == "viewer" and new_role != "viewer":
+            viewer_sockets.discard(websocket)
+        role = new_role
+        if role == "viewer":
+            viewer_sockets.add(websocket)
+            await websocket.send_json({
+                "type": "status",
+                "level": "ok",
+                "message": "자막 수신 대기 중...",
+            })
+        elif role == "broadcast" and not broadcast_announced:
+            broadcast_announced = True
+            await broadcast_to_viewers({
+                "type": "status",
+                "level": "ok",
+                "message": "화면 방송이 연결되었습니다.",
+            })
 
     if mlx_whisper is None:
         await websocket.send_json({
@@ -287,6 +394,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             "message": f"로컬 맥 연결됨 (번역 모델: {active_ollama_model})",
         })
 
+    if role in ("viewer", "broadcast"):
+        await apply_role_transition(role)
+
     audio_chunks: list[np.ndarray] = []
     total_samples = 0
     speech_detected = False
@@ -294,6 +404,14 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     last_interim_time = time.monotonic()
     context_history: list[str] = []
     warned_ollama = False
+
+    async def emit_payload(payload: dict[str, Any]) -> None:
+        if role == "broadcast":
+            await broadcast_to_viewers(payload)
+        try:
+            await websocket.send_json(payload)
+        except Exception:
+            pass
 
     async def process_buffer(is_final: bool) -> None:
         nonlocal audio_chunks, total_samples, speech_detected, last_interim_time, warned_ollama
@@ -319,7 +437,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             async with whisper_lock:
                 raw_text = await asyncio.to_thread(_transcribe_sync, audio_f32, lang_code)
         except Exception as exc:
-            await websocket.send_json({
+            await emit_payload({
                 "type": "status",
                 "level": "error",
                 "message": f"음성 인식 오류: {exc}",
@@ -341,7 +459,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
         if warn_msg and not warned_ollama:
             warned_ollama = True
-            await websocket.send_json({
+            await emit_payload({
                 "type": "status",
                 "level": "warn",
                 "message": warn_msg,
@@ -352,7 +470,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if len(context_history) > 2:
                 context_history.pop(0)
 
-        await websocket.send_json({
+        await emit_payload({
             "type": "caption",
             "text": translated,
             "original": raw_text,
@@ -372,12 +490,18 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     continue
 
                 if data.get("type") == "config":
+                    req_role = str(data.get("role") or role).strip().lower()
+                    if req_role != role:
+                        await apply_role_transition(req_role)
                     src_lang = str(data.get("srcLang") or src_lang)
                     requested_ollama_model = str(data.get("ollamaModel") or "").strip()
                     ollama_connected, active_ollama_model, _ = await detect_ollama_model(
                         requested_ollama_model
                     )
                     warned_ollama = False
+                continue
+
+            if role == "viewer":
                 continue
 
             pcm_bytes = message.get("bytes")
@@ -420,3 +544,12 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             })
         except Exception:
             pass
+    finally:
+        if role == "viewer":
+            viewer_sockets.discard(websocket)
+        elif role == "broadcast" and broadcast_announced:
+            await broadcast_to_viewers({
+                "type": "status",
+                "level": "warn",
+                "message": "화면 방송이 종료되었습니다.",
+            })

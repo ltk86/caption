@@ -1,5 +1,9 @@
 local-server/.venv/
 local-server/__pycache__/
+local-server/.access-token
+ios-app/Secrets.xcconfig
+*.xcuserdatad/
+*.xcworkspace/xcuserdata/
 **/__pycache__/
 *.pyc
 .DS_Store

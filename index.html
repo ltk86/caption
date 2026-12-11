@@ -91,7 +91,7 @@
   #status {
     font-size: 13px;
     color: #999;
-    padding: 0 20px;
+    padding: 8px 20px 0 20px;
   }
   #status.status-ok { color: #4ade80; }
   #status.status-warn { color: #fbbf24; }
@@ -149,6 +149,7 @@
         <input id="localUrl" type="text" placeholder="ws://127.0.0.1:8765/ws">
         <button type="button" id="checkLocalBtn" class="secondary-btn">연결 확인</button>
       </div>
+      <input id="localToken" type="password" placeholder="로컬 서버 접속 비밀번호">
     </div>
 
     <div id="azureOptions" class="sub-group" style="display:none;">
@@ -164,6 +165,7 @@
 
     <select id="srcLang">
       <option value="en-US">원본 언어: 영어</option>
+      <option value="ko-KR">원본 언어: 한국어 (받아쓰기)</option>
       <option value="ja-JP">원본 언어: 일본어</option>
       <option value="zh-CN">원본 언어: 중국어(普通话)</option>
       <option value="es-ES">원본 언어: 스페인어</option>
@@ -189,13 +191,13 @@
 
   <div id="status"></div>
   <div id="caption"><div id="captionText"><div id="prevLine" class="final"></div><div id="curLine"></div></div></div>
+  <video id="pipVideo" muted playsinline webkit-playsinline autoplay preload="auto" style="position:fixed;bottom:0;left:4px;width:2px;height:2px;opacity:0.01;pointer-events:none;"></video>
   <div id="controls">
     <button id="pipBtn">PIP로 띄우기</button>
     <button id="stopBtn">중지</button>
   </div>
 
   <canvas id="capCanvas" width="800" height="320" style="position:fixed;bottom:0;left:0;width:2px;height:2px;opacity:0.01;pointer-events:none;"></canvas>
-  <video id="pipVideo" muted playsinline webkit-playsinline autoplay style="position:fixed;bottom:0;left:4px;width:2px;height:2px;opacity:0.01;pointer-events:none;"></video>
 
 <script>
 let recognizer;
@@ -227,6 +229,7 @@ let awaitingNetwork = false; // 오프라인이라 재시도를 보류 중인지
 const MAX_RECONNECT_ATTEMPTS = 5;
 let currentEngine = 'local';
 let currentLocalUrl = '';
+let currentLocalToken = '';
 let currentKey = '';
 let currentSrcLang = '';
 let currentAudioSource = 'mic';
@@ -274,7 +277,7 @@ function setStatus(msg, type) {
 
 function getDefaultLocalWsUrl() {
   const host = window.location.hostname;
-  if (window.location.protocol !== 'file:' && (host === 'localhost' || host === '127.0.0.1' || window.location.port === '8765')) {
+  if (window.location.protocol !== 'file:' && host && !host.endsWith('.github.io')) {
     const wsProto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     return `${wsProto}//${window.location.host}/ws`;
   }
@@ -393,73 +396,44 @@ function getOrCreateSubtitleTrack() {
   return track;
 }
 
+function initNativeSubtitleVideo() {
+  pipVideoEl.muted = true;
+  pipVideoEl.loop = true;
+  pipVideoEl.playsInline = true;
+  if (!pipVideoEl.getAttribute('src')) {
+    pipVideoEl.src = 'pip-bg.mp4?v=2';
+  }
+  getOrCreateSubtitleTrack();
+  pipVideoEl.play().catch(() => {});
+}
+
 async function prepareNativeSubtitlePip() {
   if (!isAppleWebKitPip) return false;
-  if (nativePipReady) return true;
+  initNativeSubtitleVideo();
+  if (nativePipReady && pipVideoEl.readyState >= 1) return true;
   if (nativePipPromise) return nativePipPromise;
 
   nativePipPromise = (async () => {
-    const seedCanvas = document.createElement('canvas');
-    seedCanvas.width = 640;
-    seedCanvas.height = 360;
-    const sctx = seedCanvas.getContext('2d');
-    sctx.fillStyle = '#0b0b0f';
-    sctx.fillRect(0, 0, seedCanvas.width, seedCanvas.height);
-
-    const mimeCandidates = [
-      'video/mp4',
-      'video/mp4;codecs=avc1',
-      'video/mp4;codecs=h264',
-      'video/webm;codecs=vp9',
-      'video/webm;codecs=vp8',
-      'video/webm'
-    ];
-    const mimeType = (window.MediaRecorder && mimeCandidates.find(t => MediaRecorder.isTypeSupported(t))) || null;
-    if (!mimeType) {
-      setStatus('이 기기에서는 PIP용 영상을 만들 수 없습니다(MediaRecorder 미지원).', 'warn');
-      return false;
-    }
-
-    const seedStream = seedCanvas.captureStream(2);
-    const chunks = [];
-    const recorder = new MediaRecorder(seedStream, { mimeType });
-    recorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
-
-    await new Promise((resolve) => {
-      recorder.onstop = resolve;
-      recorder.start();
-      setTimeout(() => {
-        if (recorder.state !== 'inactive') recorder.stop();
-      }, 2000);
-    });
-    seedStream.getTracks().forEach(t => t.stop());
-
-    const blob = new Blob(chunks, { type: mimeType });
-    const url = URL.createObjectURL(blob);
-
-    pipVideoEl.muted = true;
-    pipVideoEl.loop = true;
-    pipVideoEl.src = url;
-
-    const loaded = await new Promise((resolve) => {
+    const loaded = pipVideoEl.readyState >= 1 ? true : await new Promise((resolve) => {
       let settled = false;
       const done = (ok) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        pipVideoEl.onloadedmetadata = null;
-        pipVideoEl.onerror = null;
+        pipVideoEl.removeEventListener('loadedmetadata', onReady);
+        pipVideoEl.removeEventListener('canplay', onReady);
+        pipVideoEl.removeEventListener('error', onErr);
         resolve(ok);
       };
+      const onReady = () => done(true);
+      const onErr = () => done(false);
       const timer = setTimeout(() => done(false), 5000);
-      pipVideoEl.onloadedmetadata = () => done(true);
-      pipVideoEl.onerror = () => done(false);
-      pipVideoEl.load();
+      pipVideoEl.addEventListener('loadedmetadata', onReady);
+      pipVideoEl.addEventListener('canplay', onReady);
+      pipVideoEl.addEventListener('error', onErr);
     });
 
     if (!loaded) {
-      URL.revokeObjectURL(url);
-      pipVideoEl.removeAttribute('src');
       setStatus('PIP용 무음 영상 초기화에 실패했습니다.', 'warn');
       return false;
     }
@@ -494,11 +468,10 @@ function resetNativeSubtitlePip() {
   if (nativeSubtitleTrack) {
     Array.from(nativeSubtitleTrack.cues || []).forEach(c => nativeSubtitleTrack.removeCue(c));
   }
-  if (pipVideoEl.src) {
-    URL.revokeObjectURL(pipVideoEl.src);
-    pipVideoEl.removeAttribute('src');
-    pipVideoEl.load();
-  }
+  pipVideoEl.pause();
+  pipVideoEl.muted = true;
+  pipVideoEl.controls = false;
+  pipVideoEl.style.display = 'none';
   nativePipReady = false;
 }
 
@@ -531,7 +504,7 @@ async function startPipStream() {
   }, 200);
 }
 
-// URL 해시(#key=...&lang=...&engine=...)에서 설정 파싱 후 주소창에서 즉시 제거
+// URL 해시(#key=...&lang=...&engine=...&token=...)에서 설정 파싱 후 주소창에서 즉시 제거
 function applySettingsFromHash() {
   if (!window.location.hash || window.location.hash.length < 2) return null;
   const params = new URLSearchParams(window.location.hash.slice(1));
@@ -539,15 +512,17 @@ function applySettingsFromHash() {
   const hashLang = params.get('lang');
   const hashEngine = params.get('engine');
   const hashLocalUrl = params.get('localUrl');
-  if (!hashKey && !hashLang && !hashEngine && !hashLocalUrl) return null;
+  const hashToken = params.get('token');
+  if (!hashKey && !hashLang && !hashEngine && !hashLocalUrl && !hashToken) return null;
 
   const existing = (() => {
     try { return JSON.parse(localStorage.getItem('captionSettings') || '{}'); } catch (e) { return {}; }
   })();
 
   const merged = {
-    engine: hashEngine || existing.engine || (hashKey ? 'azure' : 'local'),
+    engine: hashEngine || (hashToken ? 'local' : (existing.engine || (hashKey ? 'azure' : 'local'))),
     localUrl: hashLocalUrl || existing.localUrl || getDefaultLocalWsUrl(),
+    localToken: hashToken || existing.localToken || '',
     key: hashKey || existing.key || '',
     srcLang: hashLang || existing.srcLang || 'en-US',
     audioSource: existing.audioSource || 'mic'
@@ -567,10 +542,15 @@ window.addEventListener('DOMContentLoaded', () => {
     } catch (e) { return null; }
   })();
 
-  document.getElementById('localUrl').value = (saved && saved.localUrl) || getDefaultLocalWsUrl();
+  let resolvedLocalUrl = (saved && saved.localUrl) || getDefaultLocalWsUrl();
+  if (window.location.protocol === 'https:' && /^ws:\/\/(127\.0\.0\.1|localhost)(:\d+)?\b/i.test(resolvedLocalUrl)) {
+    resolvedLocalUrl = getDefaultLocalWsUrl();
+  }
+  document.getElementById('localUrl').value = resolvedLocalUrl;
 
   if (saved) {
     document.getElementById('engine').value = saved.engine || (saved.key ? 'azure' : 'local');
+    document.getElementById('localToken').value = saved.localToken || '';
     document.getElementById('key').value = saved.key || '';
     const langSelect = document.getElementById('srcLang');
     const isKnown = Array.from(langSelect.options).some(o => o.value === saved.srcLang);
@@ -585,20 +565,63 @@ window.addEventListener('DOMContentLoaded', () => {
     document.getElementById('rememberMe').checked = saved.rememberMe !== false;
   }
 
+  const supportsDisplayAudio = !!(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+  if (!supportsDisplayAudio) {
+    const audioSelect = document.getElementById('audioSource');
+    const displayOpt = audioSelect.querySelector('option[value="display"]');
+    if (displayOpt) {
+      displayOpt.disabled = true;
+      displayOpt.textContent = '오디오 입력: 화면/탭 오디오 공유 (데스크톱 크롬 전용 · 현재 기기 미지원)';
+    }
+    audioSelect.value = 'mic';
+  }
+
   updateEngineUI();
   if (fromHash) {
     setStatus('링크에서 설정을 불러와 저장했습니다.', 'ok');
   }
 });
 
-document.getElementById('engine').addEventListener('change', updateEngineUI);
+function saveLocalSettings() {
+  let existing = {};
+  try { existing = JSON.parse(localStorage.getItem('captionSettings') || '{}'); } catch (e) {}
+  const langSelectValue = document.getElementById('srcLang').value;
+  const srcLang = langSelectValue === 'custom'
+    ? (document.getElementById('customLang').value.trim() || existing.srcLang || 'en-US')
+    : langSelectValue;
+  const updated = {
+    ...existing,
+    engine: document.getElementById('engine').value,
+    localUrl: document.getElementById('localUrl').value.trim() || getDefaultLocalWsUrl(),
+    localToken: document.getElementById('localToken').value.trim(),
+    srcLang,
+    audioSource: document.getElementById('audioSource').value
+  };
+  try {
+    localStorage.setItem('captionSettings', JSON.stringify(updated));
+  } catch (e) {}
+}
+
+document.getElementById('engine').addEventListener('change', () => {
+  updateEngineUI();
+  saveLocalSettings();
+});
 
 document.getElementById('srcLang').addEventListener('change', (e) => {
   document.getElementById('customLang').style.display = (e.target.value === 'custom') ? 'block' : 'none';
+  saveLocalSettings();
 });
 
-// 키/언어/로컬주소 입력창에서 Enter로 바로 시작할 수 있게
-['key', 'customLang', 'localUrl'].forEach((id) => {
+document.getElementById('audioSource').addEventListener('change', saveLocalSettings);
+document.getElementById('customLang').addEventListener('change', saveLocalSettings);
+['localUrl', 'localToken'].forEach((id) => {
+  const el = document.getElementById(id);
+  el.addEventListener('input', saveLocalSettings);
+  el.addEventListener('change', saveLocalSettings);
+});
+
+// 키/언어/로컬주소/비밀번호 입력창에서 Enter로 바로 시작할 수 있게
+['key', 'customLang', 'localUrl', 'localToken'].forEach((id) => {
   document.getElementById(id).addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -610,6 +633,7 @@ document.getElementById('srcLang').addEventListener('change', (e) => {
 // 로컬 서버 연결 확인
 document.getElementById('checkLocalBtn').addEventListener('click', async () => {
   const wsUrl = document.getElementById('localUrl').value.trim() || getDefaultLocalWsUrl();
+  const localToken = document.getElementById('localToken').value.trim();
   const healthUrl = wsUrlToHealthUrl(wsUrl);
   if (!healthUrl) {
     setStatus('올바른 WebSocket 주소(ws:// 또는 wss://)를 입력해주세요.', 'error');
@@ -617,9 +641,15 @@ document.getElementById('checkLocalBtn').addEventListener('click', async () => {
   }
   setStatus('로컬 맥 서버 연결 확인 중...');
   try {
-    const resp = await fetch(healthUrl, { cache: 'no-store' });
+    const headers = localToken ? { 'X-Caption-Token': localToken } : {};
+    const resp = await fetch(healthUrl, { cache: 'no-store', headers });
+    if (resp.status === 401) {
+      setStatus('접속 비밀번호가 올바르지 않습니다.', 'error');
+      return;
+    }
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     const data = await resp.json();
+    saveLocalSettings();
     if (!data.whisperAvailable) {
       setStatus('서버는 연결됐지만 mlx-whisper가 설치되지 않았습니다. setup.sh를 실행해주세요.', 'warn');
     } else if (!data.ollamaConnected || !data.ollamaModel) {
@@ -874,6 +904,10 @@ function enterCaptionView(statusMessage) {
   document.getElementById('setup').style.display = 'none';
   document.getElementById('caption').style.display = 'flex';
   document.getElementById('controls').style.display = 'flex';
+  if (isAppleWebKitPip) {
+    pipVideoEl.controls = true;
+    pipVideoEl.style.cssText = 'display:block;width:240px;height:135px;margin:0 auto 8px auto;border-radius:10px;background:#0b0b0f;border:1px solid #222;';
+  }
   setStatus(statusMessage, 'ok');
   startPipStream();
   requestWakeLock();
@@ -911,7 +945,7 @@ async function startLocalRecognition() {
     return;
   }
 
-  ws.send(JSON.stringify({ type: 'config', srcLang: currentSrcLang }));
+  ws.send(JSON.stringify({ type: 'config', srcLang: currentSrcLang, token: currentLocalToken }));
 
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   localAudioCtx = new AudioCtx();
@@ -947,9 +981,15 @@ async function startLocalRecognition() {
     } catch (e) {}
   };
 
-  ws.onclose = () => {
+  ws.onclose = (event) => {
     stopLocalAudioPipeline();
     if (!isManualStop) {
+      if (event.code === 4401) {
+        isManualStop = true;
+        document.getElementById('stopBtn').click();
+        setStatus('접속 비밀번호가 올바르지 않습니다. 비밀번호를 확인해주세요.', 'error');
+        return;
+      }
       scheduleReconnect('로컬 서버 연결 종료');
     }
   };
@@ -1056,6 +1096,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
 
   const engine = document.getElementById('engine').value;
   const localUrl = document.getElementById('localUrl').value.trim() || getDefaultLocalWsUrl();
+  const localToken = document.getElementById('localToken').value.trim();
   const key = document.getElementById('key').value.trim();
   const langSelectValue = document.getElementById('srcLang').value;
   const srcLang = langSelectValue === 'custom'
@@ -1093,6 +1134,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   const settingsToSave = {
     engine,
     localUrl,
+    localToken,
     srcLang,
     audioSource,
     rememberMe: remember,
@@ -1102,6 +1144,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
 
   currentEngine = engine;
   currentLocalUrl = localUrl;
+  currentLocalToken = localToken;
   currentKey = key;
   currentSrcLang = srcLang;
   currentAudioSource = audioSource;
@@ -1115,11 +1158,17 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   startBtn.textContent = '시작 중...';
   setStatus(audioSource === 'display' ? '공유할 화면/탭을 선택해주세요...' : '마이크 권한을 요청하는 중...');
 
+  // iOS Safari 자동재생 정책을 통과하도록 사용자 제스처 콜스택 안에서 PIP 배경 영상을 선행 시작
+  if (isAppleWebKitPip) {
+    prepareNativeSubtitlePip();
+  }
+
   await startRecognition();
 
   // 성공 시에는 setup 화면이 숨겨지므로 그대로 두고, 실패했을 때만 버튼을 복구한다
   if (document.getElementById('setup').style.display !== 'none') {
     isManualStop = true;
+    if (isAppleWebKitPip) resetNativeSubtitlePip();
     startBtn.disabled = false;
     startBtn.textContent = '시작';
   }
@@ -1169,32 +1218,56 @@ pipVideoEl.addEventListener('webkitpresentationmodechanged', () => {
   setPipBtnLabel(pipVideoEl.webkitPresentationMode === 'picture-in-picture');
 });
 
-// iOS Safari는 표준 Picture-in-Picture API 대신 webkit 전용 API를 쓰는 경우가 있어 둘 다 지원
+// iOS Safari는 표준 Picture-in-Picture API 대신 webkit 전용 API를 동기 사용자 제스처로 호출해야 동작함
 document.getElementById('pipBtn').addEventListener('click', async () => {
   if (isAppleWebKitPip) {
-    // 녹화가 아직 안 끝났으면 여기서 마무리될 때까지 기다림 (보통 시작 버튼을 누른 시점에 이미 준비됨)
-    const ready = await prepareNativeSubtitlePip();
-    if (!ready) return;
-  }
-
-  const usesWebkitApi = typeof pipVideoEl.webkitSupportsPresentationMode === 'function'
-    && pipVideoEl.webkitSupportsPresentationMode('picture-in-picture');
-
-  try {
-    // 비디오가 실제로 재생 준비(readyState)되지 않으면 iOS에서 PIP 요청이 조용히 무시되는 경우가 있음
-    if (pipVideoEl.readyState < 2) {
-      await pipVideoEl.play().catch(() => {});
-    }
-
-    if (usesWebkitApi) {
-      const inPip = pipVideoEl.webkitPresentationMode === 'picture-in-picture';
-      pipVideoEl.webkitSetPresentationMode(inPip ? 'inline' : 'picture-in-picture');
+    if (!pipVideoEl.getAttribute('src')) {
+      initNativeSubtitleVideo();
+      setStatus('PIP 영상을 준비 중입니다. 1초 뒤 다시 눌러주세요.', 'warn');
       return;
     }
+    // 오디오 트랙이 포함된 무음 MP4이므로 사용자 제스처 안에서 음소거 해제해야 iOS가 PIP 자격을 인정함
+    pipVideoEl.muted = false;
+    if (pipVideoEl.paused) {
+      pipVideoEl.play().catch(() => {});
+    }
+    const supportsWebkitPip = typeof pipVideoEl.webkitSupportsPresentationMode === 'function'
+      && pipVideoEl.webkitSupportsPresentationMode('picture-in-picture');
+    if (supportsWebkitPip) {
+      try {
+        const inPip = pipVideoEl.webkitPresentationMode === 'picture-in-picture';
+        pipVideoEl.webkitSetPresentationMode(inPip ? 'inline' : 'picture-in-picture');
+      } catch (err) {
+        alert('PIP 실행에 실패했어요: ' + err.message);
+      }
+      return;
+    }
+    if (document.pictureInPictureEnabled && typeof pipVideoEl.requestPictureInPicture === 'function') {
+      try {
+        if (document.pictureInPictureElement) {
+          await document.exitPictureInPicture();
+        } else {
+          await pipVideoEl.requestPictureInPicture();
+        }
+        return;
+      } catch (err) {}
+    }
+    if (window.navigator.standalone) {
+      setStatus('홈 화면 앱(PWA)에서는 iOS가 PIP를 제한할 수 있습니다. Safari 브라우저에서 직접 열어보세요.', 'warn');
+    } else {
+      setStatus('현재 Safari 상태에서 PIP를 지원하지 않습니다(영상 준비 상태: ' + pipVideoEl.readyState + ').', 'warn');
+    }
+    return;
+  }
 
+  try {
     if (!document.pictureInPictureEnabled) {
       alert('이 브라우저/기기는 Picture-in-Picture 기능을 지원하지 않습니다.');
       return;
+    }
+
+    if (pipVideoEl.readyState < 2) {
+      await pipVideoEl.play().catch(() => {});
     }
 
     if (document.pictureInPictureElement) {

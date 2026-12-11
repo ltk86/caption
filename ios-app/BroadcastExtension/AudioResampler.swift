@@ -1,0 +1,148 @@
+import CoreMedia
+import Foundation
+
+enum AudioResampler {
+    static let targetSampleRate: Double = 16000.0
+
+    static func convertToMono16kInt16(sampleBuffer: CMSampleBuffer) -> Data? {
+        guard let formatDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(formatDesc) else {
+            return nil
+        }
+
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate > 0 else {
+            return nil
+        }
+
+        let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numSamples > 0 else { return nil }
+
+        var blockBuffer: CMBlockBuffer?
+        var neededSize = 0
+        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &neededSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: 0,
+            audioBufferListOut: nil
+        )
+        guard neededSize > 0 else { return nil }
+
+        let rawABL = UnsafeMutableRawPointer.allocate(
+            byteCount: neededSize,
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawABL.deallocate() }
+
+        let ablPtr = rawABL.bindMemory(to: AudioBufferList.self, capacity: 1)
+        let status = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: nil,
+            bufferListOut: ablPtr,
+            bufferListSize: neededSize,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            audioBufferListOut: &blockBuffer
+        )
+        guard status == noErr else { return nil }
+
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        guard !buffers.isEmpty else { return nil }
+
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let channels = max(1, Int(asbd.mChannelsPerFrame))
+        let bits = Int(asbd.mBitsPerChannel)
+
+        var monoFloat = [Float](repeating: 0, count: numSamples)
+
+        if isNonInterleaved {
+            let activeChannels = min(channels, buffers.count)
+            for ch in 0..<activeChannels {
+                guard let mData = buffers[ch].mData else { continue }
+                let chSamples = min(numSamples, Int(buffers[ch].mDataByteSize) / max(1, bits / 8))
+                if isFloat && bits == 32 {
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    for i in 0..<chSamples { monoFloat[i] += ptr[i] }
+                } else if isSignedInt && bits == 16 {
+                    let ptr = mData.assumingMemoryBound(to: Int16.self)
+                    for i in 0..<chSamples { monoFloat[i] += Float(ptr[i]) / 32768.0 }
+                } else if isSignedInt && bits == 32 {
+                    let ptr = mData.assumingMemoryBound(to: Int32.self)
+                    for i in 0..<chSamples { monoFloat[i] += Float(ptr[i]) / Float(Int32.max) }
+                }
+            }
+            if activeChannels > 1 {
+                let scale = 1.0 / Float(activeChannels)
+                for i in 0..<numSamples { monoFloat[i] *= scale }
+            }
+        } else {
+            guard let mData = buffers[0].mData else { return nil }
+            let invChannels = 1.0 / Float(channels)
+            if isFloat && bits == 32 {
+                let ptr = mData.assumingMemoryBound(to: Float.self)
+                let totalFloats = Int(buffers[0].mDataByteSize) / 4
+                let validFrames = min(numSamples, totalFloats / channels)
+                for i in 0..<validFrames {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for ch in 0..<channels { sum += ptr[base + ch] }
+                    monoFloat[i] = sum * invChannels
+                }
+            } else if isSignedInt && bits == 16 {
+                let ptr = mData.assumingMemoryBound(to: Int16.self)
+                let totalInts = Int(buffers[0].mDataByteSize) / 2
+                let validFrames = min(numSamples, totalInts / channels)
+                for i in 0..<validFrames {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for ch in 0..<channels { sum += Float(ptr[base + ch]) / 32768.0 }
+                    monoFloat[i] = sum * invChannels
+                }
+            } else if isSignedInt && bits == 32 {
+                let ptr = mData.assumingMemoryBound(to: Int32.self)
+                let totalInts = Int(buffers[0].mDataByteSize) / 4
+                let validFrames = min(numSamples, totalInts / channels)
+                for i in 0..<validFrames {
+                    var sum: Float = 0
+                    let base = i * channels
+                    for ch in 0..<channels { sum += Float(ptr[base + ch]) / Float(Int32.max) }
+                    monoFloat[i] = sum * invChannels
+                }
+            } else {
+                return nil
+            }
+        }
+
+        let inputRate = asbd.mSampleRate
+        let outCount = max(1, Int((Double(numSamples) * targetSampleRate / inputRate).rounded(.down)))
+        var outPCM = [Int16](repeating: 0, count: outCount)
+
+        if abs(inputRate - targetSampleRate) < 1.0 {
+            for i in 0..<min(numSamples, outCount) {
+                let clamped = max(-1.0, min(1.0, monoFloat[i]))
+                outPCM[i] = clamped < 0 ? Int16(clamped * 32768.0) : Int16(clamped * 32767.0)
+            }
+        } else {
+            let ratio = inputRate / targetSampleRate
+            for i in 0..<outCount {
+                let pos = Double(i) * ratio
+                let idx = Int(pos)
+                let frac = Float(pos - Double(idx))
+                let s0 = monoFloat[min(idx, numSamples - 1)]
+                let s1 = monoFloat[min(idx + 1, numSamples - 1)]
+                let sample = s0 + (s1 - s0) * frac
+                let clamped = max(-1.0, min(1.0, sample))
+                outPCM[i] = clamped < 0 ? Int16(clamped * 32768.0) : Int16(clamped * 32767.0)
+            }
+        }
+
+        return outPCM.withUnsafeBytes { Data($0) }
+    }
+}
