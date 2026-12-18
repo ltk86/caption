@@ -1,4 +1,6 @@
 import asyncio
+from collections import deque
+from dataclasses import dataclass, field
 import hmac
 import json
 import os
@@ -25,11 +27,19 @@ OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
 
 SAMPLE_RATE = 16000
-VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.004"))
+VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.01"))
+VAD_NOISE_FLOOR_MULTIPLIER = float(os.getenv("VAD_NOISE_FLOOR_MULTIPLIER", "2.5"))
+VAD_NOISE_FLOOR_ALPHA = float(os.getenv("VAD_NOISE_FLOOR_ALPHA", "0.05"))
+VAD_MIN_SPEECH_FRAMES = max(1, int(os.getenv("VAD_MIN_SPEECH_FRAMES", "3")))
 SILENCE_DURATION_SEC = 0.65
 INTERIM_INTERVAL_SEC = 1.3
 MAX_CHUNK_SEC = 7.0
 MIN_SPEECH_SEC = 0.35
+MAX_FINAL_QUEUE_SIZE = 2
+
+SEGMENT_NO_SPEECH_PROB_THRESHOLD = 0.6
+SEGMENT_AVG_LOGPROB_THRESHOLD = -1.0
+SEGMENT_COMPRESSION_RATIO_THRESHOLD = 2.4
 
 PREFERRED_OLLAMA_PREFIXES = (
     "gemma3",
@@ -40,7 +50,7 @@ PREFERRED_OLLAMA_PREFIXES = (
     "llama3",
 )
 
-# Whisper가 무음/배경음에서 자주 만들어내는 대표 환각 문구 패턴
+# Whisper가 무음/배경음에서 자주 만들어내는 대표 환각 문구 패턴 (부분 일치)
 HALLUCINATION_PATTERNS = (
     "thank you for watching",
     "thanks for watching",
@@ -53,6 +63,55 @@ HALLUCINATION_PATTERNS = (
     "mbc 뉴스",
     "ご視聴ありがとうございました",
 )
+
+# 문장 전체가 일치할 때만 걸러내는 짧은 단독 환각 문구
+EXACT_HALLUCINATION_PHRASES = frozenset({
+    "thank you",
+    "thanks",
+    "thank you very much",
+    "thanks so much",
+    "thanks a lot",
+    "okay",
+    "ok",
+    "bye",
+    "bye bye",
+    "goodbye",
+    "see you",
+    "see you next time",
+    "you",
+    "uh",
+    "um",
+    "hmm",
+    "hm",
+    "huh",
+    "mm",
+    "mhm",
+    "oh",
+    "ah",
+    "so",
+    "and",
+    "the end",
+    "music",
+    "applause",
+    "laughter",
+    "silence",
+    "inaudible",
+    "blank audio",
+    "감사합니다",
+    "고맙습니다",
+    "수고하셨습니다",
+    "안녕히 계세요",
+    "다음 영상에서 만나요",
+    "음",
+    "어",
+    "아",
+    "음악",
+    "박수",
+    "ありがとう",
+    "ありがとうございます",
+    "ありがとうございました",
+    "お疲れ様でした",
+})
 
 app = FastAPI(title="Local Mac Caption Server")
 app.add_middleware(
@@ -217,6 +276,12 @@ def _normalize_whisper_lang(src_lang: str) -> str | None:
     return code or None
 
 
+def _normalize_exact_phrase(text: str) -> str:
+    cleaned = re.sub(r"[^\w가-힣ぁ-んァ-ヶ一-龥]+", " ", text.lower())
+    cleaned = cleaned.replace("_", " ")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _is_hallucination(text: str) -> bool:
     cleaned = text.strip()
     if not cleaned:
@@ -227,11 +292,175 @@ def _is_hallucination(text: str) -> bool:
     for pat in HALLUCINATION_PATTERNS:
         if pat in lower:
             return True
+    normalized = _normalize_exact_phrase(cleaned)
+    if not normalized or normalized in EXACT_HALLUCINATION_PHRASES:
+        return True
     # 동일 구두점/단어 과도 반복 필터
-    tokens = lower.split()
+    tokens = normalized.split()
     if len(tokens) >= 6 and len(set(tokens)) <= 2:
         return True
     return False
+
+
+def _filter_whisper_segments(result: dict[str, Any]) -> str:
+    segments = result.get("segments")
+    if not isinstance(segments, list) or not segments:
+        return (result.get("text") or "").strip()
+
+    kept: list[str] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        no_speech_prob = seg.get("no_speech_prob")
+        if no_speech_prob is not None and float(no_speech_prob) >= SEGMENT_NO_SPEECH_PROB_THRESHOLD:
+            continue
+        avg_logprob = seg.get("avg_logprob")
+        if avg_logprob is not None and float(avg_logprob) < SEGMENT_AVG_LOGPROB_THRESHOLD:
+            continue
+        compression_ratio = seg.get("compression_ratio")
+        if compression_ratio is not None and float(compression_ratio) > SEGMENT_COMPRESSION_RATIO_THRESHOLD:
+            continue
+        seg_text = str(seg.get("text") or "").strip()
+        if seg_text:
+            kept.append(seg_text)
+
+    return " ".join(kept).strip()
+
+
+def compute_rms(samples: np.ndarray) -> float:
+    if samples.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(samples * samples)))
+
+
+def compute_vad_threshold(
+    noise_floor: float | None,
+    base_threshold: float = VAD_RMS_THRESHOLD,
+    multiplier: float = VAD_NOISE_FLOOR_MULTIPLIER,
+) -> float:
+    if noise_floor is None:
+        return base_threshold
+    return max(base_threshold, noise_floor * multiplier)
+
+
+def update_noise_floor(
+    noise_floor: float | None,
+    rms: float,
+    alpha: float = VAD_NOISE_FLOOR_ALPHA,
+) -> float:
+    if noise_floor is None:
+        return rms
+    return (1.0 - alpha) * noise_floor + alpha * rms
+
+
+@dataclass
+class VADState:
+    base_threshold: float = VAD_RMS_THRESHOLD
+    noise_multiplier: float = VAD_NOISE_FLOOR_MULTIPLIER
+    noise_alpha: float = VAD_NOISE_FLOOR_ALPHA
+    min_speech_frames: int = VAD_MIN_SPEECH_FRAMES
+    sample_rate: int = SAMPLE_RATE
+    silence_duration_sec: float = SILENCE_DURATION_SEC
+    max_chunk_sec: float = MAX_CHUNK_SEC
+    min_speech_sec: float = MIN_SPEECH_SEC
+
+    noise_floor: float | None = None
+    speech_detected: bool = False
+    consecutive_speech_frames: int = 0
+    pending_chunks: list[np.ndarray] = field(default_factory=list)
+    audio_chunks: list[np.ndarray] = field(default_factory=list)
+    total_samples: int = 0
+    silence_samples: int = 0
+
+
+@dataclass
+class VADFrameResult:
+    rms: float
+    threshold: float
+    is_speech_frame: bool
+    speech_started: bool = False
+    final_audio: np.ndarray | None = None
+
+
+def reset_vad_utterance(state: VADState) -> None:
+    state.speech_detected = False
+    state.consecutive_speech_frames = 0
+    state.pending_chunks.clear()
+    state.audio_chunks.clear()
+    state.total_samples = 0
+    state.silence_samples = 0
+
+
+def process_vad_frame(state: VADState, samples: np.ndarray) -> VADFrameResult:
+    rms = compute_rms(samples)
+    threshold = compute_vad_threshold(
+        state.noise_floor,
+        state.base_threshold,
+        state.noise_multiplier,
+    )
+    is_speech_frame = rms >= threshold
+    speech_started = False
+    final_audio: np.ndarray | None = None
+
+    if not state.speech_detected:
+        if is_speech_frame:
+            state.consecutive_speech_frames += 1
+            state.pending_chunks.append(samples)
+            if state.consecutive_speech_frames >= state.min_speech_frames:
+                state.speech_detected = True
+                speech_started = True
+                state.audio_chunks = list(state.pending_chunks)
+                state.total_samples = sum(chunk.size for chunk in state.audio_chunks)
+                state.silence_samples = 0
+                state.pending_chunks.clear()
+        else:
+            state.consecutive_speech_frames = 0
+            state.pending_chunks.clear()
+            state.noise_floor = update_noise_floor(state.noise_floor, rms, state.noise_alpha)
+    else:
+        state.audio_chunks.append(samples)
+        state.total_samples += samples.size
+        if is_speech_frame:
+            state.silence_samples = 0
+        else:
+            state.silence_samples += samples.size
+            state.noise_floor = update_noise_floor(state.noise_floor, rms, state.noise_alpha)
+
+    if state.speech_detected:
+        duration_sec = state.total_samples / state.sample_rate
+        silence_sec = state.silence_samples / state.sample_rate
+        active_samples = state.total_samples - state.silence_samples
+        min_samples = int(state.sample_rate * state.min_speech_sec)
+
+        if duration_sec >= state.max_chunk_sec:
+            if state.total_samples >= min_samples:
+                final_audio = np.concatenate(state.audio_chunks)
+            reset_vad_utterance(state)
+        elif silence_sec >= state.silence_duration_sec:
+            if active_samples >= min_samples:
+                final_audio = np.concatenate(state.audio_chunks)
+            reset_vad_utterance(state)
+
+    return VADFrameResult(
+        rms=rms,
+        threshold=threshold,
+        is_speech_frame=is_speech_frame,
+        speech_started=speech_started,
+        final_audio=final_audio,
+    )
+
+
+def enqueue_final_item(
+    queue: deque[Any],
+    item: Any,
+    max_size: int = MAX_FINAL_QUEUE_SIZE,
+) -> bool:
+    dropped = False
+    while len(queue) >= max_size:
+        queue.popleft()
+        dropped = True
+    queue.append(item)
+    return dropped
 
 
 def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
@@ -245,7 +474,7 @@ def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
     if lang_code:
         kwargs["language"] = lang_code
     result = mlx_whisper.transcribe(audio_f32, **kwargs)
-    return (result.get("text") or "").strip()
+    return _filter_whisper_segments(result)
 
 
 async def translate_to_korean(
@@ -397,13 +626,15 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     if role in ("viewer", "broadcast"):
         await apply_role_transition(role)
 
-    audio_chunks: list[np.ndarray] = []
-    total_samples = 0
-    speech_detected = False
-    last_speech_time = time.monotonic()
+    vad_state = VADState()
     last_interim_time = time.monotonic()
     context_history: list[str] = []
     warned_ollama = False
+
+    final_queue: deque[tuple[np.ndarray, str]] = deque()
+    pending_interim: tuple[np.ndarray, str] | None = None
+    inference_in_flight = False
+    work_event = asyncio.Event()
 
     async def emit_payload(payload: dict[str, Any]) -> None:
         if role == "broadcast":
@@ -413,26 +644,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         except Exception:
             pass
 
-    async def process_buffer(is_final: bool) -> None:
-        nonlocal audio_chunks, total_samples, speech_detected, last_interim_time, warned_ollama
-        nonlocal active_ollama_model, ollama_connected
+    async def run_inference(audio_f32: np.ndarray, job_src_lang: str, is_final: bool) -> None:
+        nonlocal warned_ollama, active_ollama_model, ollama_connected
 
-        if total_samples < int(SAMPLE_RATE * MIN_SPEECH_SEC):
-            if is_final:
-                audio_chunks = []
-                total_samples = 0
-                speech_detected = False
+        if audio_f32.size < int(SAMPLE_RATE * MIN_SPEECH_SEC):
             return
 
-        audio_f32 = np.concatenate(audio_chunks)
-        if is_final:
-            audio_chunks = []
-            total_samples = 0
-            speech_detected = False
-        else:
-            last_interim_time = time.monotonic()
-
-        lang_code = _normalize_whisper_lang(src_lang)
+        lang_code = _normalize_whisper_lang(job_src_lang)
         try:
             async with whisper_lock:
                 raw_text = await asyncio.to_thread(_transcribe_sync, audio_f32, lang_code)
@@ -452,7 +670,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
         translated, warn_msg = await translate_to_korean(
             raw_text,
-            src_lang,
+            job_src_lang,
             context_history,
             active_ollama_model,
         )
@@ -477,6 +695,41 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             "isFinal": is_final,
         })
 
+    async def inference_worker() -> None:
+        nonlocal pending_interim, inference_in_flight, last_interim_time
+
+        while True:
+            await work_event.wait()
+            while True:
+                if final_queue:
+                    audio_f32, job_src_lang = final_queue.popleft()
+                    is_final = True
+                elif pending_interim is not None:
+                    audio_f32, job_src_lang = pending_interim
+                    pending_interim = None
+                    is_final = False
+                else:
+                    work_event.clear()
+                    break
+
+                inference_in_flight = True
+                try:
+                    await run_inference(audio_f32, job_src_lang, is_final)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await emit_payload({
+                        "type": "status",
+                        "level": "error",
+                        "message": f"자막 처리 오류: {exc}",
+                    })
+                finally:
+                    if not is_final:
+                        last_interim_time = time.monotonic()
+                    inference_in_flight = False
+
+    worker_task = asyncio.create_task(inference_worker())
+
     try:
         while True:
             message = await websocket.receive()
@@ -493,6 +746,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     req_role = str(data.get("role") or role).strip().lower()
                     if req_role != role:
                         await apply_role_transition(req_role)
+                        if role == "viewer":
+                            reset_vad_utterance(vad_state)
+                            final_queue.clear()
+                            pending_interim = None
                     src_lang = str(data.get("srcLang") or src_lang)
                     requested_ollama_model = str(data.get("ollamaModel") or "").strip()
                     ollama_connected, active_ollama_model, _ = await detect_ollama_model(
@@ -512,26 +769,27 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if samples.size == 0:
                 continue
 
-            rms = float(np.sqrt(np.mean(samples * samples)))
+            vad_result = process_vad_frame(vad_state, samples)
             now = time.monotonic()
 
-            if rms >= VAD_RMS_THRESHOLD:
-                if not speech_detected:
-                    speech_detected = True
-                    last_interim_time = now
-                last_speech_time = now
+            if vad_result.speech_started:
+                last_interim_time = now
 
-            if speech_detected:
-                audio_chunks.append(samples)
-                total_samples += samples.size
-                duration_sec = total_samples / SAMPLE_RATE
-
-                if duration_sec >= MAX_CHUNK_SEC:
-                    await process_buffer(is_final=True)
-                elif now - last_speech_time >= SILENCE_DURATION_SEC:
-                    await process_buffer(is_final=True)
-                elif now - last_interim_time >= INTERIM_INTERVAL_SEC and duration_sec >= MIN_SPEECH_SEC:
-                    await process_buffer(is_final=False)
+            if vad_result.final_audio is not None:
+                pending_interim = None
+                enqueue_final_item(final_queue, (vad_result.final_audio, src_lang))
+                work_event.set()
+            elif vad_state.speech_detected:
+                active_samples = vad_state.total_samples - vad_state.silence_samples
+                if (
+                    not inference_in_flight
+                    and pending_interim is None
+                    and not final_queue
+                    and active_samples >= int(SAMPLE_RATE * MIN_SPEECH_SEC)
+                    and now - last_interim_time >= INTERIM_INTERVAL_SEC
+                ):
+                    pending_interim = (np.concatenate(vad_state.audio_chunks), src_lang)
+                    work_event.set()
 
     except WebSocketDisconnect:
         pass
@@ -545,6 +803,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         except Exception:
             pass
     finally:
+        worker_task.cancel()
+        try:
+            await worker_task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            pass
         if role == "viewer":
             viewer_sockets.discard(websocket)
         elif role == "broadcast" and broadcast_announced:
