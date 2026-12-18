@@ -497,6 +497,28 @@ def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
     return _filter_whisper_segments(result)
 
 
+_TRANSLATION_SPLIT_RE = re.compile(r"\s*\(\s*또는|\s*->|\s*→|\s+or\s+", re.IGNORECASE)
+_TRANSLATION_EMPHASIS_RE = re.compile(r"\*\*|__|[*`]")
+_TRANSLATION_QUOTE_CHARS = " \t\r\n\"'“”‘’"
+
+
+def _clean_translation(text: str) -> str:
+    first_line = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+    if not first_line:
+        return ""
+
+    head = _TRANSLATION_SPLIT_RE.split(first_line, maxsplit=1)[0]
+    cleaned = _TRANSLATION_EMPHASIS_RE.sub("", head).strip(_TRANSLATION_QUOTE_CHARS)
+    if cleaned:
+        return cleaned
+    return _TRANSLATION_EMPHASIS_RE.sub("", first_line).strip()
+
+
 async def translate_to_korean(
     text: str,
     src_lang: str,
@@ -551,8 +573,8 @@ async def translate_to_korean(
             # think 필드를 지원하지 않는 구버전 Ollama 폴백
             payload = {k: v for k, v in payload.items() if k != "think"}
             resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
-        if resp.status_code == 500:
-            # 토큰 반복 제한 등으로 500이 발생한 경우 temperature를 올려 한 번만 재시도
+        if resp.status_code == 500 and "repeat" in (resp.text or "").lower():
+            # 토큰 반복 제한으로 500이 발생한 경우 temperature를 올려 한 번만 재시도
             retry_payload = {
                 **payload,
                 "options": {**payload["options"], "temperature": 0.6},
@@ -560,7 +582,7 @@ async def translate_to_korean(
             resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=retry_payload, timeout=12.0)
         resp.raise_for_status()
         data = resp.json()
-        translated = (data.get("message") or {}).get("content", "").strip()
+        translated = _clean_translation((data.get("message") or {}).get("content") or "")
         if not translated:
             return text, None
         return translated, None
