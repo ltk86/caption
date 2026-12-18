@@ -5,9 +5,12 @@ import hmac
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 import numpy as np
@@ -26,17 +29,24 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
+OLLAMA_REPEAT_PENALTY = float(os.getenv("OLLAMA_REPEAT_PENALTY", "").strip() or "1.15")
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "").strip() or "128")
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "").strip() or "4096")
+OLLAMA_AUTO_RESTART = os.getenv("OLLAMA_AUTO_RESTART", "1").strip().lower() not in ("0", "false", "no")
+OLLAMA_RESTART_COOLDOWN_SEC = float(os.getenv("OLLAMA_RESTART_COOLDOWN_SEC", "15.0"))
 DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
     "당신은 개인용 실시간 영상 자막 번역가입니다. "
-    "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막으로 번역하세요.\n"
-    "- 원문의 뜻, 어조, 표현 수위를 그대로 살려 직역에 가깝게 번역하세요.\n"
+    "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막 한 줄로만 번역하세요.\n"
+    "- 원문의 뜻, 어조, 표현 수위를 그대로 살려 직설적으로 번역하세요.\n"
     "- 욕설, 비속어, 성적·노골적 표현을 절대 순화·완곡화·생략·검열하지 말고, "
-    "원문과 같은 수위의 직접적인 한국어 구어 표현으로 그대로 옮기세요.\n"
+    "실제 한국어 구어에서 쓰는 거칠고 직설적인 속어로 옮기세요.\n"
+    "  예: jerk off -> 딸 치다, fuck -> 떡치다/박다/씨발, "
+    "성적 맥락의 イク/イっちゃう -> 가버려/갈 것 같아, イッていいよ/イッてもいいよ -> 싸도 돼/가도 돼, イカせて -> 싸게 해줘.\n"
+    "- 일상 대사나 정중한 인사말은 문맥에 맞게 정상적이고 자연스럽게 번역하세요.\n"
     "- 반말과 존댓말은 원문의 말투와 격식을 그대로 따르세요. "
     "거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
-    "- 반드시 한국어(한글) 번역문만 출력하세요. "
-    "고유명사를 제외하고 한자, 중국어, 영어 설명이나 원문 단어를 절대 섞지 마세요.\n"
-    "- 설명, 따옴표, 괄호 주석, 접두사 없이 번역문만 출력하세요."
+    "- 반드시 한국어(한글)로만 출력하세요. 일본어(가나/한자), 중국어, 영어 단어·설명을 절대 섞지 마세요.\n"
+    "- '(또는 ...)', '/', '->', 괄호 주석, 따옴표, 마크다운 기호 없이 최종 번역문 한 문장만 출력하세요."
 )
 TRANSLATION_SYSTEM_PROMPT = (
     os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
@@ -142,6 +152,8 @@ app.add_middleware(
 whisper_lock = asyncio.Lock()
 http_client: httpx.AsyncClient | None = None
 viewer_sockets: set[WebSocket] = set()
+ollama_restart_lock = asyncio.Lock()
+_last_ollama_restart_ts: float = 0.0
 
 
 async def broadcast_to_viewers(payload: dict[str, Any]) -> None:
@@ -494,6 +506,123 @@ def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
     return _filter_whisper_segments(result)
 
 
+_TRANSLATION_SPLIT_RE = re.compile(
+    r"\s*\(\s*(?:또는|직역|의역|속어|문맥|context)|\s*->|\s*→|\s+or\s+|\s+/\s+",
+    re.IGNORECASE,
+)
+_TRANSLATION_PREFIX_RE = re.compile(r"^(?:번역|자막)\s*[:：]\s*")
+_TRANSLATION_EMPHASIS_RE = re.compile(r"\*\*|__|[*`]")
+_TRANSLATION_QUOTE_CHARS = " \t\r\n\"'“”‘’"
+
+
+def _clean_translation(text: str) -> str:
+    first_line = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            first_line = stripped
+            break
+    if not first_line:
+        return ""
+
+    first_line = _TRANSLATION_PREFIX_RE.sub("", first_line)
+    head = _TRANSLATION_SPLIT_RE.split(first_line, maxsplit=1)[0]
+    cleaned = _TRANSLATION_EMPHASIS_RE.sub("", head).strip(_TRANSLATION_QUOTE_CHARS)
+    if cleaned:
+        return cleaned
+    return _TRANSLATION_EMPHASIS_RE.sub("", first_line).strip(_TRANSLATION_QUOTE_CHARS)
+
+
+def _is_local_ollama_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+async def _probe_ollama_alive(timeout: float = 1.5) -> bool:
+    if http_client is None:
+        return False
+    try:
+        resp = await http_client.get(f"{OLLAMA_URL}/api/tags", timeout=timeout)
+        return resp.status_code == 200
+    except Exception:
+        return False
+
+
+def _launch_ollama_sync(hard_reset: bool = False) -> None:
+    if hard_reset:
+        subprocess.run(["pkill", "-f", "ollama serve"], check=False)
+        time.sleep(0.8)
+    if Path("/Applications/Ollama.app").exists():
+        subprocess.run(["open", "-g", "-a", "Ollama"], check=False)
+        return
+    ollama_bin = shutil.which("ollama")
+    if ollama_bin:
+        subprocess.Popen(
+            [ollama_bin, "serve"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+
+
+async def restart_ollama_service() -> bool:
+    global _last_ollama_restart_ts
+    if not OLLAMA_AUTO_RESTART or not _is_local_ollama_url(OLLAMA_URL):
+        return False
+
+    async with ollama_restart_lock:
+        if await _probe_ollama_alive():
+            return True
+
+        now = time.monotonic()
+        if now - _last_ollama_restart_ts < OLLAMA_RESTART_COOLDOWN_SEC:
+            for _ in range(4):
+                await asyncio.sleep(0.5)
+                if await _probe_ollama_alive():
+                    return True
+            return False
+
+        _last_ollama_restart_ts = now
+        await asyncio.to_thread(_launch_ollama_sync, False)
+        for _ in range(5):
+            await asyncio.sleep(0.5)
+            if await _probe_ollama_alive():
+                return True
+
+        await asyncio.to_thread(_launch_ollama_sync, True)
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            if await _probe_ollama_alive():
+                return True
+        return False
+
+
+def _is_ollama_disconnect_error(exc: Exception) -> bool:
+    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadError)):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None:
+        return exc.response.status_code in (502, 503, 504)
+    return False
+
+
+async def _post_ollama_chat(payload: dict[str, Any], timeout: float = 12.0) -> httpx.Response:
+    assert http_client is not None
+    resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=timeout)
+    if resp.status_code == 400:
+        # think 필드를 지원하지 않는 구버전 Ollama 폴백
+        payload = {k: v for k, v in payload.items() if k != "think"}
+        resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=timeout)
+    if resp.status_code == 500 and "repeat" in (resp.text or "").lower():
+        # 토큰 반복 제한으로 500이 발생한 경우 temperature를 올려 한 번만 재시도
+        retry_payload = {
+            **payload,
+            "options": {**payload["options"], "temperature": 0.6},
+        }
+        resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=retry_payload, timeout=timeout)
+    resp.raise_for_status()
+    return resp
+
+
 async def translate_to_korean(
     text: str,
     src_lang: str,
@@ -518,12 +647,24 @@ async def translate_to_korean(
     )
     user_prompt = f"{context_block}다음 대사를 한국어 자막으로 번역하세요:\n{text}"
 
+    repeat_penalty_env = os.getenv("OLLAMA_REPEAT_PENALTY", "").strip()
+    repeat_penalty = float(repeat_penalty_env) if repeat_penalty_env else OLLAMA_REPEAT_PENALTY
+    num_predict_env = os.getenv("OLLAMA_NUM_PREDICT", "").strip()
+    num_predict = int(num_predict_env) if num_predict_env else OLLAMA_NUM_PREDICT
+    num_ctx_env = os.getenv("OLLAMA_NUM_CTX", "").strip()
+    num_ctx = int(num_ctx_env) if num_ctx_env else OLLAMA_NUM_CTX
+
     payload: dict[str, Any] = {
         "model": model_name,
         "stream": False,
         "think": False,
         "keep_alive": OLLAMA_KEEP_ALIVE,
-        "options": {"temperature": 0.1},
+        "options": {
+            "temperature": 0.1,
+            "repeat_penalty": repeat_penalty,
+            "num_predict": num_predict,
+            "num_ctx": num_ctx,
+        },
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -531,18 +672,26 @@ async def translate_to_korean(
     }
 
     try:
-        resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
-        if resp.status_code == 400:
-            # think 필드를 지원하지 않는 구버전 Ollama 폴백
-            payload.pop("think", None)
-            resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
-        resp.raise_for_status()
+        resp = await _post_ollama_chat(payload, timeout=12.0)
         data = resp.json()
-        translated = (data.get("message") or {}).get("content", "").strip()
+        translated = _clean_translation((data.get("message") or {}).get("content") or "")
         if not translated:
             return text, None
         return translated, None
     except Exception as exc:
+        should_restart = _is_ollama_disconnect_error(exc) or (
+            isinstance(exc, httpx.ReadTimeout) and not await _probe_ollama_alive(1.5)
+        )
+        if should_restart and await restart_ollama_service():
+            try:
+                resp = await _post_ollama_chat(payload, timeout=25.0)
+                data = resp.json()
+                translated = _clean_translation((data.get("message") or {}).get("content") or "")
+                if not translated:
+                    return text, None
+                return translated, None
+            except Exception as retry_exc:
+                exc = retry_exc
         return text, f"Ollama 번역 실패({type(exc).__name__}): 원문을 표시합니다."
 
 
@@ -684,6 +833,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
         if not active_ollama_model:
             ollama_connected, active_ollama_model, _ = await detect_ollama_model(requested_ollama_model)
+            if not ollama_connected and await restart_ollama_service():
+                ollama_connected, active_ollama_model, _ = await detect_ollama_model(requested_ollama_model)
 
         translated, warn_msg = await translate_to_korean(
             raw_text,
