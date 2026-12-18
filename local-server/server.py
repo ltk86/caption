@@ -26,6 +26,9 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
+OLLAMA_REPEAT_PENALTY = float(os.getenv("OLLAMA_REPEAT_PENALTY", "").strip() or "1.15")
+OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "").strip() or "128")
+OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "").strip() or "4096")
 DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
     "당신은 개인용 실시간 영상 자막 번역가입니다. "
     "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막으로 번역하세요.\n"
@@ -518,12 +521,24 @@ async def translate_to_korean(
     )
     user_prompt = f"{context_block}다음 대사를 한국어 자막으로 번역하세요:\n{text}"
 
+    repeat_penalty_env = os.getenv("OLLAMA_REPEAT_PENALTY", "").strip()
+    repeat_penalty = float(repeat_penalty_env) if repeat_penalty_env else OLLAMA_REPEAT_PENALTY
+    num_predict_env = os.getenv("OLLAMA_NUM_PREDICT", "").strip()
+    num_predict = int(num_predict_env) if num_predict_env else OLLAMA_NUM_PREDICT
+    num_ctx_env = os.getenv("OLLAMA_NUM_CTX", "").strip()
+    num_ctx = int(num_ctx_env) if num_ctx_env else OLLAMA_NUM_CTX
+
     payload: dict[str, Any] = {
         "model": model_name,
         "stream": False,
         "think": False,
         "keep_alive": OLLAMA_KEEP_ALIVE,
-        "options": {"temperature": 0.1},
+        "options": {
+            "temperature": 0.1,
+            "repeat_penalty": repeat_penalty,
+            "num_predict": num_predict,
+            "num_ctx": num_ctx,
+        },
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
@@ -534,8 +549,15 @@ async def translate_to_korean(
         resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
         if resp.status_code == 400:
             # think 필드를 지원하지 않는 구버전 Ollama 폴백
-            payload.pop("think", None)
+            payload = {k: v for k, v in payload.items() if k != "think"}
             resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=12.0)
+        if resp.status_code == 500:
+            # 토큰 반복 제한 등으로 500이 발생한 경우 temperature를 올려 한 번만 재시도
+            retry_payload = {
+                **payload,
+                "options": {**payload["options"], "temperature": 0.6},
+            }
+            resp = await http_client.post(f"{OLLAMA_URL}/api/chat", json=retry_payload, timeout=12.0)
         resp.raise_for_status()
         data = resp.json()
         translated = (data.get("message") or {}).get("content", "").strip()
