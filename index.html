@@ -234,6 +234,29 @@ let currentKey = '';
 let currentSrcLang = '';
 let currentAudioSource = 'mic';
 
+// 마이크 디지털 무음 감시 설정 및 상태 (currentAudioSource === 'mic' 전용)
+// 맥북 덮개가 닫혀 내장 마이크가 하드웨어에서 끊기면 0에 가까운 샘플만 들어오므로
+// 일반 마이크 잡음 바닥보다 확실히 낮은 기준값으로 연속 무음을 판정한다.
+const MIC_SILENCE_RMS_THRESHOLD = 0.0003;
+const MIC_SILENCE_DURATION_MS = 5000;
+const MIC_LEVEL_CHECK_INTERVAL_MS = 250;
+const MIC_SILENCE_WARNING_MSG = "마이크에 소리가 들어오지 않습니다. 맥북 덮개가 닫혀 있으면 내장 마이크가 꺼집니다. 덮개를 열거나, 오디오 입력을 '화면/탭 오디오 공유'로 바꿔 주세요.";
+
+let micMonitorAudioCtx = null;
+let micMonitorSourceNode = null;
+let micMonitorAnalyser = null;
+let micMonitorTimer = null;
+let micMonitorTrack = null;
+let micMonitorOnMute = null;
+let micMonitorSilentSince = null;
+let micMonitorSessionId = 0;
+let micSilenceWarningShown = false;
+let micSilenceRestoreStatusMsg = '';
+let micSilenceRestoreStatusType = '';
+let normalActiveStatusMsg = '';
+let currentStatusMsg = '';
+let currentStatusType = '';
+
 // 화면 꺼짐 방지(Wake Lock) - 자막을 보는 동안 화면이 자동으로 꺼지면
 // 인식 자체는 계속되지만 자막을 볼 수 없게 되므로 인식 중에는 꺼짐을 막는다.
 let wakeLock = null;
@@ -255,10 +278,22 @@ function hasActiveSession() {
   return Boolean(recognizer || (localWs && localWs.readyState <= WebSocket.OPEN));
 }
 // 브라우저가 탭 전환 시 Wake Lock을 자동 해제하는 경우가 있어, 다시 돌아오면 재요청
+// 페이지가 숨겨지면 마이크 무음 감시 타이머와 AudioContext도 정리하고, 돌아오면 재개한다.
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && !isManualStop && hasActiveSession() && !wakeLock) {
-    requestWakeLock();
+  if (document.visibilityState === 'hidden') {
+    stopMicSilenceMonitor({ keepWarningState: true });
+    return;
   }
+  if (document.visibilityState === 'visible' && !isManualStop && hasActiveSession()) {
+    if (!wakeLock) requestWakeLock();
+    if (currentAudioSource === 'mic' && hasLiveAudioTrack(rawStream) && !micMonitorTimer) {
+      startMicSilenceMonitor(rawStream, { preserveWarningState: true });
+    }
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  stopMicSilenceMonitor();
 });
 
 // 자막 두 줄(직전 문장 + 현재 문장) 표시용 상태
@@ -270,9 +305,178 @@ let prevDisplayText = '';
 let lastWasFinal = false;
 
 function setStatus(msg, type) {
+  currentStatusMsg = msg || '';
+  currentStatusType = type || '';
   const el = document.getElementById('status');
   el.textContent = msg;
   el.className = type ? 'status-' + type : '';
+}
+
+function computeAudioRms(samples) {
+  if (!samples || samples.length === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / samples.length);
+}
+
+function getDefaultActiveStatusMessage() {
+  return normalActiveStatusMsg || (currentEngine === 'local' ? '로컬 맥 인식 중...' : '인식 중...');
+}
+
+function isMicSilenceWarningDisplayed() {
+  return currentStatusMsg === MIC_SILENCE_WARNING_MSG && currentStatusType === 'warn';
+}
+
+function showMicSilenceWarning() {
+  if (isManualStop || currentAudioSource !== 'mic') return;
+  if (micSilenceWarningShown) return;
+  // 재연결·인증 실패 등 다른 경고/오류가 표시 중이면 덮어쓰지 않는다
+  if (currentStatusType === 'warn' || currentStatusType === 'error') return;
+  micSilenceRestoreStatusMsg = currentStatusMsg || getDefaultActiveStatusMessage();
+  micSilenceRestoreStatusType = currentStatusType || 'ok';
+  micSilenceWarningShown = true;
+  setStatus(MIC_SILENCE_WARNING_MSG, 'warn');
+}
+
+function clearMicSilenceWarningIfActive() {
+  if (isManualStop || !isMicSilenceWarningDisplayed()) return;
+  setStatus(
+    micSilenceRestoreStatusMsg || getDefaultActiveStatusMessage(),
+    micSilenceRestoreStatusType || 'ok'
+  );
+}
+
+function stopMicSilenceMonitor(options = {}) {
+  const keepWarningState = Boolean(options && options.keepWarningState);
+  micMonitorSessionId++;
+  if (micMonitorTimer !== null) {
+    clearInterval(micMonitorTimer);
+    micMonitorTimer = null;
+  }
+  if (micMonitorTrack && micMonitorOnMute) {
+    micMonitorTrack.removeEventListener('mute', micMonitorOnMute);
+  }
+  micMonitorTrack = null;
+  micMonitorOnMute = null;
+  micMonitorSilentSince = null;
+
+  if (micMonitorSourceNode) {
+    try { micMonitorSourceNode.disconnect(); } catch (e) {}
+    micMonitorSourceNode = null;
+  }
+  if (micMonitorAnalyser) {
+    try { micMonitorAnalyser.disconnect(); } catch (e) {}
+    micMonitorAnalyser = null;
+  }
+  if (micMonitorAudioCtx) {
+    const ctx = micMonitorAudioCtx;
+    micMonitorAudioCtx = null;
+    ctx.close().catch(() => {});
+  }
+
+  if (!keepWarningState) {
+    micSilenceWarningShown = false;
+    micSilenceRestoreStatusMsg = '';
+    micSilenceRestoreStatusType = '';
+  }
+}
+
+function startMicSilenceMonitor(stream, options = {}) {
+  const preserveWarningState = Boolean(options && options.preserveWarningState);
+  stopMicSilenceMonitor({ keepWarningState: preserveWarningState });
+
+  if (isManualStop || currentAudioSource !== 'mic' || !stream) return;
+  if (document.visibilityState === 'hidden') return;
+
+  const audioTracks = stream.getAudioTracks();
+  if (audioTracks.length === 0) return;
+
+  const track = audioTracks[0];
+  if (track.readyState !== 'live') return;
+
+  const sessionId = ++micMonitorSessionId;
+  micMonitorTrack = track;
+  micMonitorSilentSince = null;
+
+  micMonitorOnMute = () => {
+    if (isManualStop || sessionId !== micMonitorSessionId || currentAudioSource !== 'mic') return;
+    showMicSilenceWarning();
+  };
+  track.addEventListener('mute', micMonitorOnMute);
+
+  if (track.muted) {
+    showMicSilenceWarning();
+  }
+
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+
+  let ctx;
+  try {
+    ctx = new AudioCtx();
+    const source = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    // 출력(destination)에 연결하지 않아 스피커로 소리가 나가지 않도록 한다
+    source.connect(analyser);
+
+    micMonitorAudioCtx = ctx;
+    micMonitorSourceNode = source;
+    micMonitorAnalyser = analyser;
+  } catch (e) {
+    if (ctx) ctx.close().catch(() => {});
+    return;
+  }
+
+  if (micMonitorAudioCtx.state === 'suspended') {
+    micMonitorAudioCtx.resume().catch(() => {});
+  }
+
+  if (typeof micMonitorAnalyser.getFloatTimeDomainData !== 'function') return;
+  const samples = new Float32Array(micMonitorAnalyser.fftSize);
+
+  micMonitorTimer = setInterval(() => {
+    if (isManualStop || sessionId !== micMonitorSessionId || currentAudioSource !== 'mic') {
+      stopMicSilenceMonitor();
+      return;
+    }
+    if (!micMonitorTrack || micMonitorTrack.readyState !== 'live') {
+      stopMicSilenceMonitor();
+      return;
+    }
+    if (micMonitorTrack.muted) {
+      micMonitorSilentSince = null;
+      showMicSilenceWarning();
+      return;
+    }
+    if (!micMonitorAudioCtx || !micMonitorAnalyser) {
+      stopMicSilenceMonitor();
+      return;
+    }
+    if (micMonitorAudioCtx.state !== 'running') {
+      if (micMonitorAudioCtx.state === 'suspended') {
+        micMonitorAudioCtx.resume().catch(() => {});
+      }
+      return;
+    }
+
+    micMonitorAnalyser.getFloatTimeDomainData(samples);
+    const rms = computeAudioRms(samples);
+    if (rms < MIC_SILENCE_RMS_THRESHOLD) {
+      const now = Date.now();
+      if (micMonitorSilentSince === null) {
+        micMonitorSilentSince = now;
+      } else if (now - micMonitorSilentSince >= MIC_SILENCE_DURATION_MS) {
+        showMicSilenceWarning();
+      }
+    } else {
+      micMonitorSilentSince = null;
+      clearMicSilenceWarningIfActive();
+    }
+  }, MIC_LEVEL_CHECK_INTERVAL_MS);
 }
 
 function getDefaultLocalWsUrl() {
@@ -698,6 +902,7 @@ function updateCaptionUI(text, isFinal) {
 }
 
 function stopMicStream() {
+  stopMicSilenceMonitor();
   if (rawStream) {
     rawStream.getTracks().forEach(t => {
       t.onended = null;
@@ -818,6 +1023,7 @@ function isAuthErrorMessage(reason) {
 
 function scheduleReconnect(reason) {
   if (isManualStop) return;
+  stopMicSilenceMonitor();
   // canceled 직후 sessionStopped가 연달아 올 때 중복 카운트/중복 예약 방지
   if (reconnectTimer !== null || awaitingNetwork) return;
 
@@ -908,6 +1114,7 @@ function enterCaptionView(statusMessage) {
     pipVideoEl.controls = true;
     pipVideoEl.style.cssText = 'display:block;width:240px;height:135px;margin:0 auto 8px auto;border-radius:10px;background:#0b0b0f;border:1px solid #222;';
   }
+  normalActiveStatusMsg = statusMessage;
   setStatus(statusMessage, 'ok');
   startPipStream();
   requestWakeLock();
@@ -983,6 +1190,7 @@ async function startLocalRecognition() {
 
   ws.onclose = (event) => {
     stopLocalAudioPipeline();
+    stopMicSilenceMonitor();
     if (!isManualStop) {
       if (event.code === 4401) {
         isManualStop = true;
@@ -1057,6 +1265,7 @@ async function startRecognition() {
     recognizer = null;
   }
   stopLocalAudioPipeline();
+  stopMicSilenceMonitor();
   // display 재연결 시에는 살아있는 스트림을 재사용하므로 keepDisplayStream 체크
   if (!(currentAudioSource === 'display' && hasLiveAudioTrack(rawStream))) {
     stopMicStream();
@@ -1078,12 +1287,22 @@ async function startRecognition() {
     } else {
       await startAzureRecognition();
     }
+
+    if (isManualStop || !hasActiveSession()) {
+      stopMicSilenceMonitor();
+      return;
+    }
+
+    if (currentAudioSource === 'mic' && rawStream) {
+      startMicSilenceMonitor(rawStream);
+    }
   } catch (err) {
     if (recognizer) {
       try { recognizer.close(); } catch (e) {}
       recognizer = null;
     }
     stopLocalAudioPipeline();
+    stopMicSilenceMonitor();
     stopMicStream();
     const msg = (err && err.message) ? err.message : String(err);
     setStatus('시작 실패: ' + msg, 'error');
@@ -1168,6 +1387,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   // 성공 시에는 setup 화면이 숨겨지므로 그대로 두고, 실패했을 때만 버튼을 복구한다
   if (document.getElementById('setup').style.display !== 'none') {
     isManualStop = true;
+    stopMicSilenceMonitor();
     if (isAppleWebKitPip) resetNativeSubtitlePip();
     startBtn.disabled = false;
     startBtn.textContent = '시작';
@@ -1287,11 +1507,13 @@ document.getElementById('stopBtn').addEventListener('click', () => {
   reconnectTimer = null;
   releaseWakeLock();
   stopLocalAudioPipeline();
+  stopMicSilenceMonitor();
 
   const finishStop = () => {
     document.getElementById('setup').style.display = 'flex';
     document.getElementById('caption').style.display = 'none';
     document.getElementById('controls').style.display = 'none';
+    normalActiveStatusMsg = '';
     setStatus('');
     document.getElementById('prevLine').textContent = '';
     document.getElementById('curLine').textContent = '';
