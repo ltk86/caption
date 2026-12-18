@@ -283,10 +283,13 @@
       <option value="custom">직접 입력...</option>
     </select>
     <input id="customLang" placeholder="예: nl-NL (네덜란드어)" style="display:none;">
-    <select id="audioSource">
-      <option value="mic">오디오 입력: 마이크(스피커 소리를 다시 듣기)</option>
-      <option value="display">오디오 입력: 화면/탭 오디오 공유(크롬 전용, 더 깨끗함)</option>
-    </select>
+    <div class="pip-font-setting">
+      <select id="audioSource">
+        <option value="mic">오디오 입력: 마이크(스피커 소리를 다시 듣기)</option>
+        <option value="display">오디오 입력: 화면 공유 오디오(크롬 전용, 전체 화면 추천)</option>
+      </select>
+      <div id="displayAudioNote" class="pip-font-note" style="display:none;">공유 창에서 '전체 화면'을 고르고 '시스템 오디오도 공유'를 켜세요. 탭을 공유하면 영상 전체화면이 탭 크기로 제한됩니다.</div>
+    </div>
     <div class="pip-font-setting">
       <select id="pipFontSize" aria-label="PIP 글자 크기">
         <option value="16">PIP 글자 크기: 16px (아주 작게)</option>
@@ -357,9 +360,11 @@ let isOpeningPip = false;
 let pipVideoResumeTimer = null;
 let pipVideoResumeBurstCount = 0;
 let pipVideoResumeBurstStart = 0;
-const PIP_VIDEO_RESUME_DEBOUNCE_MS = 100;
+const PIP_VIDEO_RESUME_DEBOUNCE_MS = 20;
 const PIP_VIDEO_RESUME_BURST_WINDOW_MS = 2000;
 const PIP_VIDEO_RESUME_MAX_BURST = 5;
+const TAB_SHARE_FULLSCREEN_NOTICE_MSG = '탭 공유 중에는 영상 전체화면이 탭 크기로 제한됩니다. 전체 화면 공유를 추천해요.';
+let pendingTabShareNotice = false;
 
 // PIP 글자 크기 및 창 상태 (Document PiP / Video PiP 공용)
 const PIP_FONT_SIZES = [16, 20, 24, 28, 32, 40];
@@ -375,9 +380,11 @@ const MAX_PIP_CANVAS_HEIGHT = 1920;
 let pipFontSize = DEFAULT_PIP_FONT_SIZE;
 let docPipWindow = null;
 let docPipWrapEl = null;
-let docPipHistoryEl = null;
-let docPipRenderedHistory = null;
+let docPipPrevRowEl = null;
+let docPipPrevEl = null;
+let docPipCurRowEl = null;
 let docPipCurEl = null;
+let docPipHasPrev = false;
 let docPipDecBtn = null;
 let docPipIncBtn = null;
 let activeVideoPipWindow = null;
@@ -493,12 +500,9 @@ function normalizeHistoryList(prevOrHistory) {
   return [];
 }
 
-function isSameHistory(a, b) {
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
+function getLatestPrevSentence(prevOrHistory) {
+  const history = normalizeHistoryList(prevOrHistory);
+  return history.length > 0 ? history[history.length - 1] : '';
 }
 
 function setStatus(msg, type) {
@@ -706,6 +710,13 @@ function updateEngineUI() {
   document.getElementById('azureOptions').style.display = engine === 'azure' ? 'flex' : 'none';
 }
 
+function updateAudioSourceUI() {
+  const audioSourceEl = document.getElementById('audioSource');
+  const noteEl = document.getElementById('displayAudioNote');
+  if (!audioSourceEl || !noteEl) return;
+  noteEl.style.display = audioSourceEl.value === 'display' ? 'block' : 'none';
+}
+
 function readStoredSettings() {
   try {
     const parsed = JSON.parse(localStorage.getItem('captionSettings') || '{}');
@@ -773,65 +784,79 @@ function isDocumentPipOpen() {
   return Boolean(docPipWindow && !docPipWindow.closed);
 }
 
+function syncDocumentPipOverflowLayout() {
+  if (!isDocumentPipOpen() || !docPipWrapEl || !docPipPrevRowEl || !docPipPrevEl || !docPipCurRowEl) return;
+  if (!docPipHasPrev) {
+    docPipPrevRowEl.style.display = 'none';
+    docPipPrevEl.style.display = 'none';
+    return;
+  }
+  docPipPrevRowEl.style.display = '';
+  docPipPrevEl.style.display = '';
+  const wrapHeight = docPipWrapEl.clientHeight || 0;
+  const prevHeight = docPipPrevRowEl.offsetHeight || 0;
+  const curHeight = docPipCurRowEl.offsetHeight || 0;
+  if (wrapHeight <= 0 || prevHeight <= 0 || curHeight <= 0) return;
+  const gapPx = Math.round(normalizePipFontSize(pipFontSize) * 0.25);
+  // 기본 두 줄 높이에서 현재 문장이 2줄로 늘어나면 직전 문장을 잠시 숨겨 현재 2줄이 잘리지 않게 유지
+  if (prevHeight + gapPx + curHeight > wrapHeight + 2 && curHeight <= wrapHeight + 2) {
+    docPipPrevRowEl.style.display = 'none';
+  }
+}
+
 function applyDocumentPipFontSize() {
   if (!isDocumentPipOpen() || !docPipWrapEl) return;
   const curPx = normalizePipFontSize(pipFontSize);
   const prevPx = getPipPrevFontSize(curPx);
+  const curLinePx = Math.round(curPx * 1.25);
   docPipWrapEl.style.fontSize = `${curPx}px`;
   if (typeof docPipWrapEl.style.setProperty === 'function') {
     docPipWrapEl.style.setProperty('--pip-font-size', `${curPx}px`);
     docPipWrapEl.style.setProperty('--pip-prev-font-size', `${prevPx}px`);
+    docPipWrapEl.style.setProperty('--pip-line-height', `${curLinePx}px`);
   }
-  if (docPipHistoryEl) {
-    docPipHistoryEl.style.fontSize = `${prevPx}px`;
+  if (docPipPrevRowEl) {
+    docPipPrevRowEl.style.fontSize = `${prevPx}px`;
   }
+  if (docPipPrevEl) {
+    docPipPrevEl.style.fontSize = `${prevPx}px`;
+  }
+  syncDocumentPipOverflowLayout();
 }
 
 function updateDocumentPipContent(mainText, prevOrHistory) {
-  if (!isDocumentPipOpen() || !docPipCurEl || !docPipHistoryEl) return;
+  if (!isDocumentPipOpen() || !docPipCurEl || !docPipPrevEl) return;
   const main = mainText ? String(mainText) : '';
-  const history = normalizeHistoryList(prevOrHistory);
+  const prev = getLatestPrevSentence(prevOrHistory);
 
-  if (!main && history.length === 0) {
-    if (!isSameHistory(history, docPipRenderedHistory)) {
-      docPipHistoryEl.textContent = '';
-      docPipRenderedHistory = [];
-    }
-    docPipHistoryEl.style.display = 'none';
+  if (!main && !prev) {
+    docPipHasPrev = false;
+    docPipPrevEl.textContent = '';
+    if (docPipPrevRowEl) docPipPrevRowEl.style.display = 'none';
+    docPipPrevEl.style.display = 'none';
     docPipCurEl.textContent = PIP_PLACEHOLDER_TEXT;
     docPipCurEl.classList.add('is-placeholder');
     return;
   }
 
   docPipCurEl.classList.remove('is-placeholder');
-  if (!isSameHistory(history, docPipRenderedHistory)) {
-    const pipDoc = docPipWindow.document;
-    docPipHistoryEl.textContent = '';
-    const parent = typeof pipDoc.createDocumentFragment === 'function'
-      ? pipDoc.createDocumentFragment()
-      : docPipHistoryEl;
-    for (const sentence of history) {
-      const itemEl = pipDoc.createElement('div');
-      itemEl.className = 'pip-prev';
-      itemEl.textContent = sentence;
-      parent.appendChild(itemEl);
-    }
-    if (parent !== docPipHistoryEl) {
-      docPipHistoryEl.appendChild(parent);
-    }
-    docPipRenderedHistory = history.slice();
-  }
-  docPipHistoryEl.style.display = history.length ? 'flex' : 'none';
+  docPipHasPrev = Boolean(prev);
+  docPipPrevEl.textContent = prev;
+  if (docPipPrevRowEl) docPipPrevRowEl.style.display = prev ? '' : 'none';
+  docPipPrevEl.style.display = prev ? '' : 'none';
   docPipCurEl.textContent = main;
+  syncDocumentPipOverflowLayout();
 }
 
 function cleanupDocumentPip(targetWin) {
   if (targetWin && docPipWindow && docPipWindow !== targetWin) return;
   docPipWindow = null;
   docPipWrapEl = null;
-  docPipHistoryEl = null;
-  docPipRenderedHistory = null;
+  docPipPrevRowEl = null;
+  docPipPrevEl = null;
+  docPipCurRowEl = null;
   docPipCurEl = null;
+  docPipHasPrev = false;
   docPipDecBtn = null;
   docPipIncBtn = null;
   if (!document.pictureInPictureElement) {
@@ -878,12 +903,12 @@ function setupDocumentPipWindow(pipWin) {
     '* { box-sizing: border-box; }',
     'html, body { margin: 0; width: 100%; height: 100%; background: #000000; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; overflow: hidden; }',
     'body { position: relative; padding: 6px 12px; overflow: hidden; }',
-    '.pip-caption { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; text-align: center; word-break: keep-all; overflow-wrap: break-word; }',
-    '.pip-history { display: flex; flex-direction: column; gap: 0.2em; flex: 0 0 auto; margin-bottom: 0.25em; font-size: var(--pip-prev-font-size, 0.85em); }',
-    '.pip-history:empty { display: none; }',
-    '.pip-prev { color: rgba(255, 255, 255, 0.55); font-size: 1em; line-height: 1.25; font-weight: 400; flex: 0 0 auto; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
-    '.pip-cur { color: #ffffff; font-size: var(--pip-font-size, 1em); line-height: 1.25; font-weight: 700; min-height: 1.25em; flex: 0 0 auto; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
-    '.pip-cur.is-placeholder { color: rgba(255, 255, 255, 0.45); font-size: var(--pip-prev-font-size, 0.85em); font-weight: 400; }',
+    '.pip-caption { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 0.25em; overflow: hidden; text-align: center; word-break: keep-all; overflow-wrap: break-word; }',
+    '.pip-prev-row { width: 100%; max-width: 100%; flex: 0 0 auto; color: rgba(255, 255, 255, 0.55); font-size: var(--pip-prev-font-size, 0.85em); line-height: 1.25; font-weight: 400; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: center; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
+    '.pip-prev { display: inline; direction: ltr; unicode-bidi: isolate; color: rgba(255, 255, 255, 0.55); font-size: 1em; line-height: 1.25; font-weight: 400; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
+    '.pip-cur-row { width: 100%; max-width: 100%; flex: 0 0 auto; font-size: var(--pip-font-size, 1em); line-height: var(--pip-line-height, 1.25em); max-height: calc(var(--pip-line-height, 1.25em) * 2); display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; text-align: center; }',
+    '.pip-cur { width: 100%; color: #ffffff; font-size: var(--pip-font-size, 1em); line-height: var(--pip-line-height, 1.25em); min-height: var(--pip-line-height, 1.25em); font-weight: 700; flex: 0 0 auto; text-align: center; word-break: keep-all; overflow-wrap: break-word; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
+    '.pip-cur.is-placeholder { color: rgba(255, 255, 255, 0.45); font-size: var(--pip-prev-font-size, 0.85em); line-height: 1.25; min-height: 1.25em; font-weight: 400; }',
     '.pip-controls { position: fixed; top: 6px; right: 8px; z-index: 10; display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px; border-radius: 10px; background: rgba(18, 18, 22, 0.8); border: 1px solid rgba(255, 255, 255, 0.16); opacity: 0; pointer-events: none; transition: opacity 0.18s ease; }',
     'body:hover .pip-controls, body.controls-visible .pip-controls, .pip-controls:focus-within { opacity: 1; pointer-events: auto; }',
     '.pip-ctrl-btn { appearance: none; border: none; border-radius: 6px; background: rgba(255, 255, 255, 0.12); color: #ffffff; font-size: 11px; line-height: 1; padding: 4px 7px; cursor: pointer; font-family: inherit; }',
@@ -895,14 +920,21 @@ function setupDocumentPipWindow(pipWin) {
   const wrapEl = pipDoc.createElement('div');
   wrapEl.className = 'pip-caption';
 
-  const historyEl = pipDoc.createElement('div');
-  historyEl.className = 'pip-history';
+  const prevRowEl = pipDoc.createElement('div');
+  prevRowEl.className = 'pip-prev-row';
+  const prevEl = pipDoc.createElement('span');
+  prevEl.className = 'pip-prev';
+  prevEl.setAttribute('dir', 'ltr');
+  prevRowEl.appendChild(prevEl);
 
+  const curRowEl = pipDoc.createElement('div');
+  curRowEl.className = 'pip-cur-row';
   const curEl = pipDoc.createElement('div');
   curEl.className = 'pip-cur';
+  curRowEl.appendChild(curEl);
 
-  wrapEl.appendChild(historyEl);
-  wrapEl.appendChild(curEl);
+  wrapEl.appendChild(prevRowEl);
+  wrapEl.appendChild(curRowEl);
   pipDoc.body.appendChild(wrapEl);
 
   const controlsEl = pipDoc.createElement('div');
@@ -950,9 +982,11 @@ function setupDocumentPipWindow(pipWin) {
   pipWin.addEventListener('blur', hideControls);
 
   docPipWrapEl = wrapEl;
-  docPipHistoryEl = historyEl;
-  docPipRenderedHistory = null;
+  docPipPrevRowEl = prevRowEl;
+  docPipPrevEl = prevEl;
+  docPipCurRowEl = curRowEl;
   docPipCurEl = curEl;
+  docPipHasPrev = false;
   docPipDecBtn = decBtn;
   docPipIncBtn = incBtn;
 
@@ -962,6 +996,11 @@ function setupDocumentPipWindow(pipWin) {
   setPipBtnLabel(true);
   hidePipOverlay();
 
+  pipWin.addEventListener('resize', () => {
+    if (docPipWindow === pipWin) {
+      syncDocumentPipOverflowLayout();
+    }
+  });
   pipWin.addEventListener('pagehide', () => {
     cleanupDocumentPip(pipWin);
   });
@@ -1074,6 +1113,50 @@ function clearPipVideoResumeTimer() {
     clearTimeout(pipVideoResumeTimer);
     pipVideoResumeTimer = null;
   }
+}
+
+function getMediaSession() {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession) return null;
+  if (typeof navigator.mediaSession.setActionHandler !== 'function') return null;
+  return navigator.mediaSession;
+}
+
+function keepPipVideoPlaying() {
+  if (isAppleWebKitPip || isManualStop || !hasActiveSession()) return;
+  const ms = getMediaSession();
+  if (ms) {
+    try { ms.playbackState = 'playing'; } catch (e) {}
+  }
+  try {
+    const playPromise = pipVideoEl.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function registerPipMediaSession() {
+  if (isAppleWebKitPip) return;
+  const ms = getMediaSession();
+  if (!ms) return;
+  try {
+    ms.setActionHandler('play', () => {
+      keepPipVideoPlaying();
+    });
+    ms.setActionHandler('pause', () => {
+      keepPipVideoPlaying();
+    });
+    ms.playbackState = 'playing';
+  } catch (e) {}
+}
+
+function clearPipMediaSession() {
+  if (isAppleWebKitPip) return;
+  const ms = getMediaSession();
+  if (!ms) return;
+  try { ms.setActionHandler('play', null); } catch (e) {}
+  try { ms.setActionHandler('pause', null); } catch (e) {}
+  try { ms.playbackState = 'none'; } catch (e) {}
 }
 
 async function openPip({ silent = false } = {}) {
@@ -1236,6 +1319,36 @@ function wrapTextLines(ctx, text, maxWidth, maxLines) {
   return lines.slice(-maxLines);
 }
 
+// 한 줄에 안 들어가는 텍스트의 앞부분을 잘라 최신 끝부분이 보이게 맞춘다 (ctx.font 설정 필요)
+function fitSingleLineTail(ctx, text, maxWidth) {
+  if (!text) return '';
+  const str = String(text).trim();
+  if (!str) return '';
+  if (ctx.measureText(str).width <= maxWidth) return str;
+
+  const chars = Array.from(str);
+  const ellipsis = '…';
+  const ellipsisWidth = ctx.measureText(ellipsis).width;
+  if (ellipsisWidth >= maxWidth) {
+    return chars[chars.length - 1];
+  }
+
+  let low = 1;
+  let high = chars.length - 1;
+  let best = '';
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = ellipsis + chars.slice(chars.length - mid).join('').trimStart();
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best || (ellipsis + chars[chars.length - 1]);
+}
+
 function getCanvasFontScale(canvas) {
   if (activeVideoPipWindow && activeVideoPipWindow.width > 0 && activeVideoPipWindow.height > 0) {
     return Math.min(
@@ -1248,7 +1361,7 @@ function getCanvasFontScale(canvas) {
 }
 
 // 캔버스에 자막 텍스트를 그려서 '가짜 비디오'로 만드는 함수 (영상 PIP용)
-// 창 크기에 맞춘 캔버스에서 고정 px 글자 크기로 아래에서부터 현재 줄 → 지난 문장들을 위로 채운다.
+// 창 크기에 맞춘 캔버스에서 고정 px 글자 크기로 직전 문장 1줄 + 현재 문장(최대 2줄)을 세로 가운데에 그린다.
 function drawCaptionToCanvas(mainText, prevOrHistory) {
   const canvas = document.getElementById('capCanvas');
   const ctx = canvas.getContext('2d', { alpha: false });
@@ -1262,7 +1375,7 @@ function drawCaptionToCanvas(mainText, prevOrHistory) {
   ctx.textBaseline = 'middle';
 
   const main = mainText ? String(mainText) : '';
-  const history = normalizeHistoryList(prevOrHistory);
+  const prev = getLatestPrevSentence(prevOrHistory);
 
   const scale = getCanvasFontScale(canvas);
   const mainFontSize = Math.max(8, Math.round(pipFontSize * scale));
@@ -1270,15 +1383,12 @@ function drawCaptionToCanvas(mainText, prevOrHistory) {
   const mainLineHeight = Math.round(mainFontSize * 1.25);
   const prevLineHeight = Math.round(prevFontSize * 1.25);
   const curGapSize = Math.round(mainFontSize * 0.25);
-  const itemGapSize = Math.round(prevFontSize * 0.2);
   const padX = Math.round(12 * scale);
   const padY = Math.round(6 * scale);
   const maxWidth = Math.max(40, w - padX * 2);
-  const topLimit = padY;
-  const bottomY = h - padY;
-  const availHeight = Math.max(mainLineHeight, bottomY - topLimit);
+  const availHeight = Math.max(mainLineHeight, h - padY * 2);
 
-  if (!main && history.length === 0) {
+  if (!main && !prev) {
     const placeholderFontSize = Math.max(8, prevFontSize);
     ctx.save();
     ctx.beginPath();
@@ -1296,37 +1406,38 @@ function drawCaptionToCanvas(mainText, prevOrHistory) {
     return;
   }
 
-  // 아래에서부터 현재 줄(최대 2줄)을 먼저 배치
+  // 현재 문장: 기본 1줄, 길면 최대 2줄(넘치면 최신 끝부분 유지)
   const maxMainLines = Math.max(1, Math.min(2, Math.floor(availHeight / mainLineHeight)));
   ctx.font = `bold ${mainFontSize}px -apple-system, sans-serif`;
-  const mainLines = main ? wrapTextLines(ctx, main, maxWidth, maxMainLines) : [];
-  const mainTop = bottomY - mainLines.length * mainLineHeight;
-
-  let cursorBottom = mainLines.length > 0 ? (mainTop - curGapSize) : bottomY;
-
-  // 남은 위쪽 공간에 최신 지난 문장부터 오래된 순으로 채우고 공간이 없으면 멈춘다
-  const prevDrawItems = [];
-  ctx.font = `${prevFontSize}px -apple-system, sans-serif`;
-  let hasPlacedHistory = false;
-  for (let idx = history.length - 1; idx >= 0; idx--) {
-    const itemBottom = hasPlacedHistory ? (cursorBottom - itemGapSize) : cursorBottom;
-    const remaining = itemBottom - topLimit;
-    const maxFitLines = Math.floor(remaining / prevLineHeight);
-    if (maxFitLines <= 0) break;
-
-    const wrapped = wrapTextLines(ctx, history[idx], maxWidth, maxFitLines);
-    if (wrapped.length === 0) continue;
-
-    const blockTop = itemBottom - wrapped.length * prevLineHeight;
-    for (let li = wrapped.length - 1; li >= 0; li--) {
-      prevDrawItems.push({
-        text: wrapped[li],
-        y: blockTop + li * prevLineHeight + prevLineHeight / 2
-      });
+  let mainLines = [];
+  if (main) {
+    if (maxMainLines === 1) {
+      const single = fitSingleLineTail(ctx, main, maxWidth);
+      mainLines = single ? [single] : [];
+    } else {
+      mainLines = wrapTextLines(ctx, main, maxWidth, maxMainLines);
     }
-    cursorBottom = blockTop;
-    hasPlacedHistory = true;
   }
+  const mainBlockHeight = mainLines.length * mainLineHeight;
+
+  // 직전 문장: 최신 1문장만 1줄로 유지(넘치면 앞부분을 잘라 끝부분 표시)
+  let prevLine = '';
+  if (prev) {
+    const neededHeight = mainLines.length > 0
+      ? (prevLineHeight + curGapSize + mainBlockHeight)
+      : prevLineHeight;
+    if (neededHeight <= availHeight) {
+      ctx.font = `${prevFontSize}px -apple-system, sans-serif`;
+      prevLine = fitSingleLineTail(ctx, prev, maxWidth);
+    }
+  }
+
+  const hasPrev = Boolean(prevLine);
+  const hasMain = mainLines.length > 0;
+  const prevBlockHeight = hasPrev ? prevLineHeight : 0;
+  const gapHeight = (hasPrev && hasMain) ? curGapSize : 0;
+  const totalBlockHeight = prevBlockHeight + gapHeight + mainBlockHeight;
+  const blockTop = (h - totalBlockHeight) / 2;
 
   ctx.save();
   ctx.beginPath();
@@ -1336,18 +1447,17 @@ function drawCaptionToCanvas(mainText, prevOrHistory) {
   ctx.miterLimit = 2;
   ctx.strokeStyle = '#000000';
 
-  if (prevDrawItems.length > 0) {
+  if (hasPrev) {
     ctx.fillStyle = 'rgba(255,255,255,0.55)';
     ctx.font = `${prevFontSize}px -apple-system, sans-serif`;
     ctx.lineWidth = Math.max(1, prevFontSize * 0.15);
-    for (let i = prevDrawItems.length - 1; i >= 0; i--) {
-      const item = prevDrawItems[i];
-      ctx.strokeText(item.text, w / 2, item.y);
-      ctx.fillText(item.text, w / 2, item.y);
-    }
+    const prevY = blockTop + prevLineHeight / 2;
+    ctx.strokeText(prevLine, w / 2, prevY);
+    ctx.fillText(prevLine, w / 2, prevY);
   }
 
-  if (mainLines.length > 0) {
+  if (hasMain) {
+    const mainTop = blockTop + prevBlockHeight + gapHeight;
     ctx.fillStyle = '#ffffff';
     ctx.font = `bold ${mainFontSize}px -apple-system, sans-serif`;
     ctx.lineWidth = Math.max(1, mainFontSize * 0.15);
@@ -1661,12 +1771,13 @@ window.addEventListener('DOMContentLoaded', () => {
     const displayOpt = audioSelect.querySelector('option[value="display"]');
     if (displayOpt) {
       displayOpt.disabled = true;
-      displayOpt.textContent = '오디오 입력: 화면/탭 오디오 공유 (데스크톱 크롬 전용 · 현재 기기 미지원)';
+      displayOpt.textContent = '오디오 입력: 화면 공유 오디오 (데스크톱 크롬 전용 · 현재 기기 미지원)';
     }
     audioSelect.value = 'mic';
   }
 
   updateEngineUI();
+  updateAudioSourceUI();
   if (fromHash) {
     setStatus('링크에서 설정을 불러와 저장했습니다.', 'ok');
   }
@@ -1713,7 +1824,10 @@ document.getElementById('srcLang').addEventListener('change', (e) => {
   saveLocalSettings();
 });
 
-document.getElementById('audioSource').addEventListener('change', saveLocalSettings);
+document.getElementById('audioSource').addEventListener('change', () => {
+  updateAudioSourceUI();
+  saveLocalSettings();
+});
 document.getElementById('customLang').addEventListener('change', saveLocalSettings);
 ['localUrl', 'localToken'].forEach((id) => {
   const el = document.getElementById(id);
@@ -1887,17 +2001,33 @@ async function acquireAudioStream() {
     }
     let displayStream;
     try {
-      displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: 'monitor' },
+        audio: true,
+        systemAudio: 'include',
+        monitorTypeSurfaces: 'include',
+        selfBrowserSurface: 'exclude',
+        preferCurrentTab: false
+      });
     } catch (err) {
       throw new Error(describeMediaError(err, 'display'));
     }
     const audioTracks = displayStream.getAudioTracks();
     if (audioTracks.length === 0) {
       displayStream.getTracks().forEach(t => t.stop());
-      throw new Error('공유한 화면/탭에 오디오가 없습니다. 공유 창에서 "탭 오디오 공유"를 체크했는지 확인해주세요.');
+      throw new Error("공유에 소리가 없습니다. 공유 창에서 '시스템 오디오도 공유'(탭이면 '탭 오디오 공유')를 켰는지 확인해주세요.");
     }
+    const videoTracks = displayStream.getVideoTracks();
+    let displaySurface = null;
+    if (videoTracks.length > 0 && typeof videoTracks[0].getSettings === 'function') {
+      try {
+        const settings = videoTracks[0].getSettings();
+        displaySurface = settings && settings.displaySurface;
+      } catch (e) {}
+    }
+    pendingTabShareNotice = displaySurface === 'browser';
     // 화면 미리보기는 필요 없으니 비디오 트랙은 바로 정리
-    displayStream.getVideoTracks().forEach(t => t.stop());
+    videoTracks.forEach(t => t.stop());
     attachTrackEndedHandler(displayStream);
     return displayStream;
   }
@@ -1930,11 +2060,13 @@ function scheduleReconnect(reason) {
   if (reconnectTimer !== null || awaitingNetwork) return;
 
   if (isAuthErrorMessage(reason)) {
+    clearPipMediaSession();
     setStatus('인증 실패: 애저 키 또는 리전 설정을 확인해주세요.', 'error');
     return;
   }
 
   if (currentAudioSource === 'display' && !hasLiveAudioTrack(rawStream)) {
+    clearPipMediaSession();
     setStatus('화면/탭 공유가 종료되어 재연결할 수 없습니다. 중지 후 다시 시작해주세요.', 'error');
     return;
   }
@@ -1949,6 +2081,7 @@ function scheduleReconnect(reason) {
 
   reconnectAttempts++;
   if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
+    clearPipMediaSession();
     setStatus('연결이 끊어졌습니다(' + reason + '). 중지 후 다시 시작해주세요.', 'error');
     return;
   }
@@ -2017,8 +2150,14 @@ function enterCaptionView(statusMessage) {
     pipVideoEl.style.cssText = 'display:block;width:240px;height:135px;margin:0 auto 8px auto;border-radius:10px;background:#0b0b0f;border:1px solid #222;';
   }
   normalActiveStatusMsg = statusMessage;
-  setStatus(statusMessage, 'ok');
+  if (pendingTabShareNotice) {
+    pendingTabShareNotice = false;
+    setStatus(TAB_SHARE_FULLSCREEN_NOTICE_MSG, 'warn');
+  } else {
+    setStatus(statusMessage, 'ok');
+  }
   startPipStream();
+  registerPipMediaSession();
   requestWakeLock();
 }
 
@@ -2181,6 +2320,7 @@ async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}
     // 오디오를 받는 동안(특히 화면 공유 선택 창 대기 중) 사용자가 중지를 눌렀다면
     // 여기서 바로 정리하고 끝낸다 - 그대로 진행하면 중지 이후에 세션이 되살아난다.
     if (isManualStop) {
+      pendingTabShareNotice = false;
       stopMicStream();
       return autoPipPromise;
     }
@@ -2215,6 +2355,7 @@ async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}
       startMicSilenceMonitor(rawStream);
     }
   } catch (err) {
+    pendingTabShareNotice = false;
     if (recognizer) {
       try { recognizer.close(); } catch (e) {}
       recognizer = null;
@@ -2222,6 +2363,7 @@ async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}
     stopLocalAudioPipeline();
     stopMicSilenceMonitor();
     stopMicStream();
+    clearPipMediaSession();
     const msg = (err && err.message) ? err.message : String(err);
     setStatus('시작 실패: ' + msg, 'error');
   }
@@ -2289,6 +2431,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   currentSrcLang = srcLang;
   currentAudioSource = audioSource;
   isManualStop = false;
+  pendingTabShareNotice = false;
   reconnectAttempts = 0;
   lastWasFinal = false;
   finalText = '';
@@ -2330,8 +2473,10 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   if (document.getElementById('setup').style.display !== 'none') {
     isManualStop = true;
     earlyVideoPipSeq++;
+    pendingTabShareNotice = false;
     hidePipOverlay();
     stopMicSilenceMonitor();
+    clearPipMediaSession();
     if (isAppleWebKitPip) {
       resetNativeSubtitlePip();
     } else {
@@ -2403,6 +2548,12 @@ pipVideoEl.addEventListener('leavepictureinpicture', () => {
 });
 pipVideoEl.addEventListener('play', () => {
   clearPipVideoResumeTimer();
+  if (!isAppleWebKitPip && !isManualStop && hasActiveSession()) {
+    const ms = getMediaSession();
+    if (ms) {
+      try { ms.playbackState = 'playing'; } catch (e) {}
+    }
+  }
 });
 pipVideoEl.addEventListener('pause', () => {
   if (isAppleWebKitPip || isManualStop || !hasActiveSession() || !pipStreamStarted) return;
@@ -2516,12 +2667,14 @@ document.getElementById('pipBtn').addEventListener('click', async () => {
 document.getElementById('stopBtn').addEventListener('click', () => {
   isManualStop = true;
   earlyVideoPipSeq++;
+  pendingTabShareNotice = false;
   awaitingNetwork = false;
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
   clearPipVideoResumeTimer();
   pipVideoResumeBurstCount = 0;
   pipVideoResumeBurstStart = 0;
+  clearPipMediaSession();
   releaseWakeLock();
   stopLocalAudioPipeline();
   stopMicSilenceMonitor();
