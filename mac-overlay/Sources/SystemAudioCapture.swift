@@ -22,6 +22,8 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private var stream: SCStream?
     private var converter: AVAudioConverter?
+    private var monoFormat: AVAudioFormat?
+    private var didLogInputFormat = false
     private var pendingSamples: [Int16] = []
     private var silenceTimer: DispatchSourceTimer?
     private var lastNonSilentUptime: TimeInterval = 0
@@ -65,6 +67,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.silenceWarningSent = false
             self.pendingSamples.removeAll(keepingCapacity: true)
             self.converter = nil
+            self.monoFormat = nil
 
             Task {
                 await self.setupAndStartStream(token: token)
@@ -182,6 +185,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         silenceTimer = nil
         pendingSamples.removeAll(keepingCapacity: false)
         converter = nil
+        monoFormat = nil
 
         if silenceWarningSent {
             silenceWarningSent = false
@@ -237,6 +241,142 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             && nsError.code == SCStreamError.userDeclined.rawValue
     }
 
+    private func commonFormatName(_ format: AVAudioCommonFormat) -> String {
+        switch format {
+        case .pcmFormatFloat32:
+            return "float32"
+        case .pcmFormatFloat64:
+            return "float64"
+        case .pcmFormatInt16:
+            return "int16"
+        case .pcmFormatInt32:
+            return "int32"
+        case .otherFormat:
+            return "other"
+        @unknown default:
+            return "unknown(\(format.rawValue))"
+        }
+    }
+
+    private func ensureMonoFormat(sampleRate: Double) -> AVAudioFormat? {
+        if let existing = monoFormat, existing.sampleRate == sampleRate {
+            return existing
+        }
+        let created = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: sampleRate,
+            channels: 1,
+            interleaved: false
+        )
+        monoFormat = created
+        return created
+    }
+
+    private func clampUnit(_ value: Float) -> Float {
+        guard value.isFinite else { return 0.0 }
+        return min(1.0, max(-1.0, value))
+    }
+
+    private func downmixToMonoFloat32(_ inputBuffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let inputFormat = inputBuffer.format
+        let frameCount = Int(inputBuffer.frameLength)
+        let channelCount = Int(inputFormat.channelCount)
+        guard frameCount > 0, channelCount >= 2 else { return nil }
+
+        guard let targetMonoFormat = ensureMonoFormat(sampleRate: inputFormat.sampleRate),
+              let monoBuffer = AVAudioPCMBuffer(
+                  pcmFormat: targetMonoFormat,
+                  frameCapacity: inputBuffer.frameLength
+              ),
+              let monoData = monoBuffer.floatChannelData?[0] else {
+            return nil
+        }
+
+        let channelDivisor = Float(channelCount)
+
+        switch inputFormat.commonFormat {
+        case .pcmFormatFloat32:
+            if inputFormat.isInterleaved {
+                guard let interleaved = inputBuffer.floatChannelData?[0] else { return nil }
+                for frameIndex in 0..<frameCount {
+                    let baseIndex = frameIndex * channelCount
+                    var sum: Float = 0.0
+                    for channelIndex in 0..<channelCount {
+                        let sample = interleaved[baseIndex + channelIndex]
+                        if sample.isFinite {
+                            sum += sample
+                        }
+                    }
+                    monoData[frameIndex] = clampUnit(sum / channelDivisor)
+                }
+            } else {
+                guard let channelData = inputBuffer.floatChannelData else { return nil }
+                for frameIndex in 0..<frameCount {
+                    var sum: Float = 0.0
+                    for channelIndex in 0..<channelCount {
+                        let sample = channelData[channelIndex][frameIndex]
+                        if sample.isFinite {
+                            sum += sample
+                        }
+                    }
+                    monoData[frameIndex] = clampUnit(sum / channelDivisor)
+                }
+            }
+
+        case .pcmFormatInt16:
+            let scale: Float = 1.0 / 32768.0
+            if inputFormat.isInterleaved {
+                guard let interleaved = inputBuffer.int16ChannelData?[0] else { return nil }
+                for frameIndex in 0..<frameCount {
+                    let baseIndex = frameIndex * channelCount
+                    var sum: Float = 0.0
+                    for channelIndex in 0..<channelCount {
+                        sum += Float(interleaved[baseIndex + channelIndex]) * scale
+                    }
+                    monoData[frameIndex] = clampUnit(sum / channelDivisor)
+                }
+            } else {
+                guard let channelData = inputBuffer.int16ChannelData else { return nil }
+                for frameIndex in 0..<frameCount {
+                    var sum: Float = 0.0
+                    for channelIndex in 0..<channelCount {
+                        sum += Float(channelData[channelIndex][frameIndex]) * scale
+                    }
+                    monoData[frameIndex] = clampUnit(sum / channelDivisor)
+                }
+            }
+
+        case .pcmFormatInt32:
+            let scale: Float = 1.0 / 2147483648.0
+            if inputFormat.isInterleaved {
+                guard let interleaved = inputBuffer.int32ChannelData?[0] else { return nil }
+                for frameIndex in 0..<frameCount {
+                    let baseIndex = frameIndex * channelCount
+                    var sum: Float = 0.0
+                    for channelIndex in 0..<channelCount {
+                        sum += Float(interleaved[baseIndex + channelIndex]) * scale
+                    }
+                    monoData[frameIndex] = clampUnit(sum / channelDivisor)
+                }
+            } else {
+                guard let channelData = inputBuffer.int32ChannelData else { return nil }
+                for frameIndex in 0..<frameCount {
+                    var sum: Float = 0.0
+                    for channelIndex in 0..<channelCount {
+                        sum += Float(channelData[channelIndex][frameIndex]) * scale
+                    }
+                    monoData[frameIndex] = clampUnit(sum / channelDivisor)
+                }
+            }
+
+        default:
+            return nil
+        }
+
+        monoBuffer.frameLength = inputBuffer.frameLength
+        return monoBuffer
+    }
+
     private func ensureConverter(for inputFormat: AVAudioFormat) -> AVAudioConverter? {
         if let existing = converter,
            existing.inputFormat.sampleRate == inputFormat.sampleRate,
@@ -278,6 +418,19 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             return
         }
 
+        if !didLogInputFormat {
+            didLogInputFormat = true
+            let interleavedText: NSString = inputFormat.isInterleaved ? "true" : "false"
+            let formatName = commonFormatName(inputFormat.commonFormat) as NSString
+            NSLog(
+                "[SystemAudioCapture] 입력 오디오 포맷: sampleRate=%.1fHz, channels=%u, interleaved=%@, commonFormat=%@",
+                inputFormat.sampleRate,
+                inputFormat.channelCount,
+                interleavedText,
+                formatName
+            )
+        }
+
         inputBuffer.frameLength = AVAudioFrameCount(numSamples)
         let copyStatus = CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer,
@@ -287,9 +440,17 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         )
         guard copyStatus == 0 else { return }
 
-        guard let activeConverter = ensureConverter(for: inputFormat) else { return }
+        let bufferForConverter: AVAudioPCMBuffer
+        if inputFormat.channelCount >= 2 {
+            guard let monoBuffer = downmixToMonoFloat32(inputBuffer) else { return }
+            bufferForConverter = monoBuffer
+        } else {
+            bufferForConverter = inputBuffer
+        }
 
-        let ratio = targetFormat.sampleRate / inputFormat.sampleRate
+        guard let activeConverter = ensureConverter(for: bufferForConverter.format) else { return }
+
+        let ratio = targetFormat.sampleRate / bufferForConverter.format.sampleRate
         let outputCapacity = AVAudioFrameCount(max(64.0, ceil(Double(numSamples) * ratio) + 64.0))
         guard let outputBuffer = AVAudioPCMBuffer(
             pcmFormat: targetFormat,
@@ -307,7 +468,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             }
             suppliedInput = true
             outStatus.pointee = .haveData
-            return inputBuffer
+            return bufferForConverter
         }
 
         guard status != .error, convertError == nil else { return }
