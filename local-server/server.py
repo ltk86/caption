@@ -34,14 +34,18 @@ OLLAMA_NUM_PREDICT = int(os.getenv("OLLAMA_NUM_PREDICT", "").strip() or "128")
 OLLAMA_NUM_CTX = int(os.getenv("OLLAMA_NUM_CTX", "").strip() or "4096")
 OLLAMA_AUTO_RESTART = os.getenv("OLLAMA_AUTO_RESTART", "1").strip().lower() not in ("0", "false", "no")
 OLLAMA_RESTART_COOLDOWN_SEC = float(os.getenv("OLLAMA_RESTART_COOLDOWN_SEC", "15.0"))
+_CAPTION_LOG_RAW = os.getenv("CAPTION_LOG_FILE", "/tmp/caption-live.jsonl").strip()
+CAPTION_LOG_FILE = "" if _CAPTION_LOG_RAW in ("", "0", "false", "no") else _CAPTION_LOG_RAW
 DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
     "당신은 개인용 실시간 영상 자막 번역가입니다. "
     "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막 한 문장으로만 번역하세요.\n"
     "- 원문의 뜻, 어조, 표현 수위를 그대로 살려 직설적으로 번역하세요.\n"
     "- 욕설, 비속어, 성적·노골적 표현을 절대 순화·완곡화·생략하지 말고, 실제 한국어 구어 속어로 그대로 옮기세요.\n"
-    "- 성적·신체 속어는 점잖은 말('거시기', '그곳', '자위', '성관계' 등)로 돌리지 말고 거친 구어 표현을 쓰세요. "
-    "예시: ちんちん, ちんぽ, dick은 '자지', まんこ, pussy는 '보지', しごく, jerk off는 '딸 치다', "
-    "fuck은 '떡치다' 또는 '씨발', 성적 맥락의 イク, イっちゃう, おいく는 '가버려' 또는 '갈 것 같아', "
+    "- 성적·신체 속어는 점잖거나 의학적인 말('거시기', '그곳', '자위', '성관계', '항문', '똥꼬', '유두' 등)로 돌리지 말고 거친 구어 표현을 쓰세요. "
+    "예시: ちんちん, ちんぽ, dick은 '자지', まんこ, pussy는 '보지', アナル, お尻の穴는 '뒷구멍', "
+    "乳首, nipple, nipples는 '꼭지', しごく, jerk off는 '딸 치다', fuck은 '떡치다' 또는 '씨발', "
+    "성적·신체 맥락의 硬くなる, 固まってくる, カチカチ는 '딱딱해지다', "
+    "성적 맥락의 イク, イっちゃう, おいく는 상황에 따라 '가버려' 또는 '싸버려', "
     "イッていいよ, イッてもいいよ는 '싸도 돼', イカせて는 '싸게 해줘'로 번역하세요.\n"
     "- 일상 대사나 정중한 인사말은 문맥에 맞게 자연스럽고 정확하게 번역하세요.\n"
     "- 반말과 존댓말은 원문의 말투와 격식을 그대로 따르세요. 거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
@@ -155,6 +159,28 @@ EXACT_HALLUCINATION_PHRASES = frozenset({
     "잘 자요",
     "잘자",
     "잘자요",
+    "おめでとうございます",
+    "おめでとう",
+    "おはようございます",
+    "おはよう",
+    "こんにちは",
+    "こんばんは",
+    "はじめまして",
+    "いただきます",
+    "お疲れ様",
+    "お疲れ様です",
+    "お疲れさまでした",
+    "ご苦労様でした",
+    "失礼します",
+    "失礼しました",
+    "いってきます",
+    "いってらっしゃい",
+    "ただいま",
+    "おかえり",
+    "おかえりなさい",
+    "また次回",
+    "ではまた次回",
+    "お楽しみに",
 })
 
 app = FastAPI(title="Local Mac Caption Server")
@@ -171,7 +197,44 @@ http_client: httpx.AsyncClient | None = None
 viewer_sockets: set[WebSocket] = set()
 ollama_restart_lock = asyncio.Lock()
 _last_ollama_restart_ts: float = 0.0
-recent_captions: deque[dict[str, Any]] = deque(maxlen=100)
+recent_captions: deque[dict[str, Any]] = deque(maxlen=300)
+
+
+def _append_caption_log(entry: dict[str, Any]) -> None:
+    if not CAPTION_LOG_FILE:
+        return
+    try:
+        with open(CAPTION_LOG_FILE, "a", encoding="utf-8") as fp:
+            fp.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
+def _record_caption_event(
+    *,
+    lang: str,
+    is_final: bool,
+    filtered: bool,
+    original: str,
+    translated: str,
+    warn: str | None,
+    whisper_ms: int,
+    translate_ms: int,
+) -> None:
+    entry: dict[str, Any] = {
+        "ts": time.strftime("%H:%M:%S"),
+        "lang": lang,
+        "isFinal": is_final,
+        "filtered": filtered,
+        "original": original,
+        "translated": translated,
+        "warn": warn,
+        "whisperMs": whisper_ms,
+        "translateMs": translate_ms,
+    }
+    recent_captions.append(entry)
+    if is_final or filtered:
+        _append_caption_log(entry)
 
 
 async def broadcast_to_viewers(payload: dict[str, Any]) -> None:
@@ -546,6 +609,15 @@ _TRANSLATION_QUOTE_CHARS = " \t\r\n\"'“”‘’"
 _CJK_OR_KANA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _KO_THEN_LATIN_RE = re.compile(r"[가-힣][a-zA-Z]+")
 _LATIN_WORD_RE = re.compile(r"[a-zA-Z]{2,}")
+_LONG_MARK_RE = re.compile(r"([〜ー~])\1{2,}")
+_REPEAT_KANA_VOWEL_RE = re.compile(r"([あいうえおぁぃぅぇぉアイウエオァィゥェォ])\1{4,}")
+_OUT_CHOONPU_RE = re.compile(r"ー+")
+_OUT_MULTI_TILDE_RE = re.compile(r"~{3,}")
+
+
+def _normalize_translation_input(text: str) -> str:
+    normalized = _LONG_MARK_RE.sub(r"\1\1", text)
+    return _REPEAT_KANA_VOWEL_RE.sub(r"\1\1\1", normalized)
 
 
 def _clean_translation(text: str) -> str:
@@ -561,9 +633,9 @@ def _clean_translation(text: str) -> str:
     first_line = _TRANSLATION_PREFIX_RE.sub("", first_line)
     head = _TRANSLATION_SPLIT_RE.split(first_line, maxsplit=1)[0]
     cleaned = _TRANSLATION_EMPHASIS_RE.sub("", head).strip(_TRANSLATION_QUOTE_CHARS)
-    if cleaned:
-        return cleaned
-    return _TRANSLATION_EMPHASIS_RE.sub("", first_line).strip(_TRANSLATION_QUOTE_CHARS)
+    result = cleaned if cleaned else _TRANSLATION_EMPHASIS_RE.sub("", first_line).strip(_TRANSLATION_QUOTE_CHARS)
+    result = _OUT_CHOONPU_RE.sub("~", result)
+    return _OUT_MULTI_TILDE_RE.sub("~~", result)
 
 
 def _has_foreign_leak(translated: str, src_lang: str, original: str = "") -> bool:
@@ -695,7 +767,8 @@ async def translate_to_korean(
         os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
         or TRANSLATION_SYSTEM_PROMPT
     )
-    user_prompt = f"{context_block}다음 대사를 한국어 자막으로 번역하세요:\n{text}"
+    normalized_text = _normalize_translation_input(text)
+    user_prompt = f"{context_block}다음 대사를 한국어 자막으로 번역하세요:\n{normalized_text}"
 
     repeat_penalty_env = os.getenv("OLLAMA_REPEAT_PENALTY", "").strip()
     repeat_penalty = float(repeat_penalty_env) if repeat_penalty_env else OLLAMA_REPEAT_PENALTY
@@ -917,17 +990,16 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
         if _is_hallucination(raw_text):
             if raw_text.strip():
-                recent_captions.append({
-                    "ts": time.strftime("%H:%M:%S"),
-                    "lang": job_src_lang,
-                    "isFinal": is_final,
-                    "filtered": True,
-                    "original": raw_text,
-                    "translated": "",
-                    "warn": None,
-                    "whisperMs": whisper_ms,
-                    "translateMs": 0,
-                })
+                _record_caption_event(
+                    lang=job_src_lang,
+                    is_final=is_final,
+                    filtered=True,
+                    original=raw_text,
+                    translated="",
+                    warn=None,
+                    whisper_ms=whisper_ms,
+                    translate_ms=0,
+                )
             return
 
         if not active_ollama_model:
@@ -956,17 +1028,16 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 last_translated_text = translated
                 last_translated_lang = job_src_lang
 
-        recent_captions.append({
-            "ts": time.strftime("%H:%M:%S"),
-            "lang": job_src_lang,
-            "isFinal": is_final,
-            "filtered": False,
-            "original": raw_text,
-            "translated": translated,
-            "warn": warn_msg,
-            "whisperMs": whisper_ms,
-            "translateMs": translate_ms,
-        })
+        _record_caption_event(
+            lang=job_src_lang,
+            is_final=is_final,
+            filtered=False,
+            original=raw_text,
+            translated=translated,
+            warn=warn_msg,
+            whisper_ms=whisper_ms,
+            translate_ms=translate_ms,
+        )
 
         if warn_msg and not warned_ollama:
             warned_ollama = True
