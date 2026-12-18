@@ -26,6 +26,22 @@ WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
+DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
+    "당신은 개인용 실시간 영상 자막 번역가입니다. "
+    "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막으로 번역하세요.\n"
+    "- 원문의 뜻, 어조, 표현 수위를 그대로 살려 직역에 가깝게 번역하세요.\n"
+    "- 욕설, 비속어, 성적·노골적 표현을 절대 순화·완곡화·생략·검열하지 말고, "
+    "원문과 같은 수위의 직접적인 한국어 구어 표현으로 그대로 옮기세요.\n"
+    "- 반말과 존댓말은 원문의 말투와 격식을 그대로 따르세요. "
+    "거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
+    "- 반드시 한국어(한글) 번역문만 출력하세요. "
+    "고유명사를 제외하고 한자, 중국어, 영어 설명이나 원문 단어를 절대 섞지 마세요.\n"
+    "- 설명, 따옴표, 괄호 주석, 접두사 없이 번역문만 출력하세요."
+)
+TRANSLATION_SYSTEM_PROMPT = (
+    os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
+    or DEFAULT_TRANSLATION_SYSTEM_PROMPT
+)
 
 SAMPLE_RATE = 16000
 VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.01"))
@@ -497,9 +513,8 @@ async def translate_to_korean(
         context_block = f"이전 자막 맥락(참고용, 번역 결과에 포함하지 말 것):\n{joined}\n\n"
 
     system_prompt = (
-        "당신은 실시간 영상 자막 번역가입니다. "
-        "입력된 외국어 발화를 자연스럽고 간결한 한국어 구어체 자막으로 번역하세요. "
-        "설명, 따옴표, 괄호 주석, 접두사 없이 번역문만 출력하세요."
+        os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
+        or TRANSLATION_SYSTEM_PROMPT
     )
     user_prompt = f"{context_block}다음 대사를 한국어 자막으로 번역하세요:\n{text}"
 
