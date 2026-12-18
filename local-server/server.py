@@ -25,14 +25,15 @@ ACCESS_TOKEN_FILE = Path(__file__).resolve().parent / ".access-token"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
+OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
 
 SAMPLE_RATE = 16000
 VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.01"))
 VAD_NOISE_FLOOR_MULTIPLIER = float(os.getenv("VAD_NOISE_FLOOR_MULTIPLIER", "2.5"))
 VAD_NOISE_FLOOR_ALPHA = float(os.getenv("VAD_NOISE_FLOOR_ALPHA", "0.05"))
-VAD_MIN_SPEECH_FRAMES = max(1, int(os.getenv("VAD_MIN_SPEECH_FRAMES", "3")))
+VAD_MIN_SPEECH_FRAMES = max(1, int(os.getenv("VAD_MIN_SPEECH_FRAMES", "2")))
 SILENCE_DURATION_SEC = 0.65
-INTERIM_INTERVAL_SEC = 1.3
+INTERIM_INTERVAL_SEC = float(os.getenv("INTERIM_INTERVAL_SEC", "0.8"))
 MAX_CHUNK_SEC = 7.0
 MIN_SPEECH_SEC = 0.35
 MAX_FINAL_QUEUE_SIZE = 2
@@ -506,6 +507,7 @@ async def translate_to_korean(
         "model": model_name,
         "stream": False,
         "think": False,
+        "keep_alive": OLLAMA_KEEP_ALIVE,
         "options": {"temperature": 0.1},
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -696,7 +698,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         })
 
     async def inference_worker() -> None:
-        nonlocal pending_interim, inference_in_flight, last_interim_time
+        nonlocal pending_interim, inference_in_flight
 
         while True:
             await work_event.wait()
@@ -724,8 +726,6 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         "message": f"자막 처리 오류: {exc}",
                     })
                 finally:
-                    if not is_final:
-                        last_interim_time = time.monotonic()
                     inference_in_flight = False
 
     worker_task = asyncio.create_task(inference_worker())
@@ -789,6 +789,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     and now - last_interim_time >= INTERIM_INTERVAL_SEC
                 ):
                     pending_interim = (np.concatenate(vad_state.audio_chunks), src_lang)
+                    last_interim_time = now
                     work_event.set()
 
     except WebSocketDisconnect:
