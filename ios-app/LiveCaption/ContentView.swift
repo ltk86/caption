@@ -9,6 +9,12 @@ struct ContentView: View {
     @AppStorage("caption_src_lang") private var srcLang: String = CaptionConfig.srcLang
     @State private var showSettings: Bool = false
 
+    private let quickLanguageOptions: [(label: String, code: String)] = [
+        ("일본어", "ja-JP"),
+        ("영어", "en-US"),
+        ("한국어", "ko-KR")
+    ]
+
     private let languageOptions: [(label: String, code: String)] = [
         ("영어 (en-US)", "en-US"),
         ("한국어 (ko-KR)", "ko-KR"),
@@ -36,6 +42,9 @@ struct ContentView: View {
             if token.isEmpty { token = CaptionConfig.token }
             if srcLang.isEmpty { srcLang = CaptionConfig.srcLang }
             wsClient.connect(urlString: wsUrl, token: token, srcLang: srcLang)
+        }
+        .onChange(of: srcLang) { newLang in
+            wsClient.updateLanguage(newLang)
         }
         .onChange(of: wsClient.prevLine) { _ in syncPiP() }
         .onChange(of: wsClient.curLine) { _ in syncPiP() }
@@ -92,6 +101,13 @@ struct ContentView: View {
 
     private var actionControls: some View {
         VStack(spacing: 12) {
+            Picker("원본 언어", selection: $srcLang) {
+                ForEach(quickLanguageOptions, id: \.code) { item in
+                    Text(item.label).tag(item.code)
+                }
+            }
+            .pickerStyle(.segmented)
+
             HStack(spacing: 12) {
                 BroadcastPickerRepresentable()
                     .frame(width: 52, height: 52)

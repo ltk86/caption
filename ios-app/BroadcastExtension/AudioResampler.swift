@@ -28,7 +28,7 @@ enum AudioResampler {
             blockBufferAllocator: nil,
             blockBufferMemoryAllocator: nil,
             flags: 0,
-            audioBufferListOut: nil
+            blockBufferOut: nil
         )
         guard neededSize > 0 else { return nil }
 
@@ -47,7 +47,7 @@ enum AudioResampler {
             blockBufferAllocator: nil,
             blockBufferMemoryAllocator: nil,
             flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
-            audioBufferListOut: &blockBuffer
+            blockBufferOut: &blockBuffer
         )
         guard status == noErr else { return nil }
 
@@ -57,6 +57,7 @@ enum AudioResampler {
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
         let channels = max(1, Int(asbd.mChannelsPerFrame))
         let bits = Int(asbd.mBitsPerChannel)
 
@@ -68,14 +69,25 @@ enum AudioResampler {
                 guard let mData = buffers[ch].mData else { continue }
                 let chSamples = min(numSamples, Int(buffers[ch].mDataByteSize) / max(1, bits / 8))
                 if isFloat && bits == 32 {
-                    let ptr = mData.assumingMemoryBound(to: Float.self)
-                    for i in 0..<chSamples { monoFloat[i] += ptr[i] }
+                    if isBigEndian {
+                        let ptr = mData.assumingMemoryBound(to: UInt32.self)
+                        for i in 0..<chSamples { monoFloat[i] += Float(bitPattern: UInt32(bigEndian: ptr[i])) }
+                    } else {
+                        let ptr = mData.assumingMemoryBound(to: Float.self)
+                        for i in 0..<chSamples { monoFloat[i] += ptr[i] }
+                    }
                 } else if isSignedInt && bits == 16 {
                     let ptr = mData.assumingMemoryBound(to: Int16.self)
-                    for i in 0..<chSamples { monoFloat[i] += Float(ptr[i]) / 32768.0 }
+                    for i in 0..<chSamples {
+                        let raw = isBigEndian ? Int16(bigEndian: ptr[i]) : Int16(littleEndian: ptr[i])
+                        monoFloat[i] += Float(raw) / 32768.0
+                    }
                 } else if isSignedInt && bits == 32 {
                     let ptr = mData.assumingMemoryBound(to: Int32.self)
-                    for i in 0..<chSamples { monoFloat[i] += Float(ptr[i]) / Float(Int32.max) }
+                    for i in 0..<chSamples {
+                        let raw = isBigEndian ? Int32(bigEndian: ptr[i]) : Int32(littleEndian: ptr[i])
+                        monoFloat[i] += Float(raw) / Float(Int32.max)
+                    }
                 }
             }
             if activeChannels > 1 {
@@ -86,14 +98,24 @@ enum AudioResampler {
             guard let mData = buffers[0].mData else { return nil }
             let invChannels = 1.0 / Float(channels)
             if isFloat && bits == 32 {
-                let ptr = mData.assumingMemoryBound(to: Float.self)
                 let totalFloats = Int(buffers[0].mDataByteSize) / 4
                 let validFrames = min(numSamples, totalFloats / channels)
-                for i in 0..<validFrames {
-                    var sum: Float = 0
-                    let base = i * channels
-                    for ch in 0..<channels { sum += ptr[base + ch] }
-                    monoFloat[i] = sum * invChannels
+                if isBigEndian {
+                    let ptr = mData.assumingMemoryBound(to: UInt32.self)
+                    for i in 0..<validFrames {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for ch in 0..<channels { sum += Float(bitPattern: UInt32(bigEndian: ptr[base + ch])) }
+                        monoFloat[i] = sum * invChannels
+                    }
+                } else {
+                    let ptr = mData.assumingMemoryBound(to: Float.self)
+                    for i in 0..<validFrames {
+                        var sum: Float = 0
+                        let base = i * channels
+                        for ch in 0..<channels { sum += ptr[base + ch] }
+                        monoFloat[i] = sum * invChannels
+                    }
                 }
             } else if isSignedInt && bits == 16 {
                 let ptr = mData.assumingMemoryBound(to: Int16.self)
@@ -102,7 +124,10 @@ enum AudioResampler {
                 for i in 0..<validFrames {
                     var sum: Float = 0
                     let base = i * channels
-                    for ch in 0..<channels { sum += Float(ptr[base + ch]) / 32768.0 }
+                    for ch in 0..<channels {
+                        let raw = isBigEndian ? Int16(bigEndian: ptr[base + ch]) : Int16(littleEndian: ptr[base + ch])
+                        sum += Float(raw) / 32768.0
+                    }
                     monoFloat[i] = sum * invChannels
                 }
             } else if isSignedInt && bits == 32 {
@@ -112,7 +137,10 @@ enum AudioResampler {
                 for i in 0..<validFrames {
                     var sum: Float = 0
                     let base = i * channels
-                    for ch in 0..<channels { sum += Float(ptr[base + ch]) / Float(Int32.max) }
+                    for ch in 0..<channels {
+                        let raw = isBigEndian ? Int32(bigEndian: ptr[base + ch]) : Int32(littleEndian: ptr[base + ch])
+                        sum += Float(raw) / Float(Int32.max)
+                    }
                     monoFloat[i] = sum * invChannels
                 }
             } else {

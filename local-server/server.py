@@ -198,6 +198,7 @@ app.add_middleware(
 whisper_lock = asyncio.Lock()
 http_client: httpx.AsyncClient | None = None
 viewer_sockets: set[WebSocket] = set()
+active_viewer_src_lang: str = ""
 ollama_restart_lock = asyncio.Lock()
 _last_ollama_restart_ts: float = 0.0
 recent_captions: deque[dict[str, Any]] = deque(maxlen=300)
@@ -861,6 +862,7 @@ async def translate_to_korean(
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket) -> None:
+    global active_viewer_src_lang
     await websocket.accept()
 
     role = "duplex"
@@ -914,6 +916,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     async def apply_role_transition(new_role: str) -> None:
         nonlocal role, broadcast_announced
+        global active_viewer_src_lang
         if new_role not in ("duplex", "viewer", "broadcast"):
             return
         if role == "viewer" and new_role != "viewer":
@@ -921,6 +924,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         role = new_role
         if role == "viewer":
             viewer_sockets.add(websocket)
+            if src_lang:
+                active_viewer_src_lang = src_lang
             await websocket.send_json({
                 "type": "status",
                 "level": "ok",
@@ -1116,13 +1121,22 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
                 if data.get("type") == "config":
                     req_role = str(data.get("role") or role).strip().lower()
+                    new_src_lang = str(data.get("srcLang") or src_lang)
+                    lang_changed = new_src_lang != src_lang
+                    src_lang = new_src_lang
                     if req_role != role:
                         await apply_role_transition(req_role)
                         if role == "viewer":
                             reset_vad_utterance(vad_state)
                             final_queue.clear()
                             pending_interim = None
-                    src_lang = str(data.get("srcLang") or src_lang)
+                    elif role == "viewer" and (lang_changed or active_viewer_src_lang != src_lang):
+                        active_viewer_src_lang = src_lang
+                        await websocket.send_json({
+                            "type": "status",
+                            "level": "ok",
+                            "message": f"원본 언어 변경: {active_viewer_src_lang}",
+                        })
                     requested_ollama_model = str(data.get("ollamaModel") or "").strip()
                     ollama_connected, active_ollama_model, _ = await detect_ollama_model(
                         requested_ollama_model
@@ -1147,9 +1161,10 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if vad_result.speech_started:
                 last_interim_time = now
 
+            effective_src_lang = (active_viewer_src_lang or src_lang) if role == "broadcast" else src_lang
             if vad_result.final_audio is not None:
                 pending_interim = None
-                enqueue_final_item(final_queue, (vad_result.final_audio, src_lang))
+                enqueue_final_item(final_queue, (vad_result.final_audio, effective_src_lang))
                 work_event.set()
             elif vad_state.speech_detected:
                 active_samples = vad_state.total_samples - vad_state.silence_samples
@@ -1160,7 +1175,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     and active_samples >= int(SAMPLE_RATE * MIN_SPEECH_SEC)
                     and now - last_interim_time >= INTERIM_INTERVAL_SEC
                 ):
-                    pending_interim = (np.concatenate(vad_state.audio_chunks), src_lang)
+                    pending_interim = (np.concatenate(vad_state.audio_chunks), effective_src_lang)
                     last_interim_time = now
                     work_event.set()
 
@@ -1185,6 +1200,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             pass
         if role == "viewer":
             viewer_sockets.discard(websocket)
+            if not viewer_sockets:
+                active_viewer_src_lang = ""
         elif role == "broadcast" and broadcast_announced:
             await broadcast_to_viewers({
                 "type": "status",

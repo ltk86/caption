@@ -28,6 +28,23 @@ final class CaptionWebSocketClient: ObservableObject {
         openSocket()
     }
 
+    func updateLanguage(_ srcLang: String) {
+        let trimmed = srcLang.trimmingCharacters(in: .whitespacesAndNewlines)
+        currentSrcLang = trimmed.isEmpty ? "en-US" : trimmed
+        guard let task = webSocketTask, task.state == .running else { return }
+
+        let payload: [String: Any] = [
+            "type": "config",
+            "role": "viewer",
+            "srcLang": currentSrcLang,
+            "token": currentToken
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+           let jsonString = String(data: jsonData, encoding: .utf8) {
+            task.send(.string(jsonString)) { _ in }
+        }
+    }
+
     func disconnect() {
         manualDisconnect = true
         reconnectTask?.cancel()
