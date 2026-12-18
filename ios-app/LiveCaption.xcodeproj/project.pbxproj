@@ -10,6 +10,7 @@
 		03DBB399289BD1092DD622B4 /* SubtitlePiPManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A281CB22EDD97C73E7A6879 /* SubtitlePiPManager.swift */; };
 		1229FC76F706C8FD6A10C674 /* AudioResampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8AEEC8B1B38FC5BB2EE669DB /* AudioResampler.swift */; };
 		14DC67BEACA1890C987D7863 /* CaptionWebSocketClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 823A1363E0BB54D9A86676F0 /* CaptionWebSocketClient.swift */; };
+		308C53EAACBD531746F8C5FB /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 17B7F63AC25301D760A01EC8 /* Assets.xcassets */; };
 		3C496F0D48CAE6C1DDB523A8 /* BroadcastPickerRepresentable.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35552D7F7001983FAC0D9CE /* BroadcastPickerRepresentable.swift */; };
 		502CA66FFA908611C21AD110 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 469DA3974B0021997A16517C /* ContentView.swift */; };
 		551AE1B486B661707C61769A /* CaptionConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE95E704511E6DB2CFA8BF8A /* CaptionConfig.swift */; };
@@ -45,6 +46,7 @@
 
 /* Begin PBXFileReference section */
 		04CDCF18F5219E8752F0D2C0 /* LiveCaption.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = LiveCaption.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		17B7F63AC25301D760A01EC8 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		2A281CB22EDD97C73E7A6879 /* SubtitlePiPManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubtitlePiPManager.swift; sourceTree = "<group>"; };
 		3790A8F69253E01EFBBB222F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		3AD5145FAD61F8D86FA36DE5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
@@ -63,6 +65,7 @@
 		13919555F5CECF4E18EFBC8E /* LiveCaption */ = {
 			isa = PBXGroup;
 			children = (
+				17B7F63AC25301D760A01EC8 /* Assets.xcassets */,
 				D35552D7F7001983FAC0D9CE /* BroadcastPickerRepresentable.swift */,
 				823A1363E0BB54D9A86676F0 /* CaptionWebSocketClient.swift */,
 				469DA3974B0021997A16517C /* ContentView.swift */,
@@ -145,6 +148,7 @@
 			buildConfigurationList = 47ED62B953CE8EB0085CF2CC /* Build configuration list for PBXNativeTarget "LiveCaption" */;
 			buildPhases = (
 				14EF719133E61563D9B93CB4 /* Sources */,
+				4E24224CC348C6516830C991 /* Resources */,
 				0B909439DCCE06D07D25170A /* Embed Foundation Extensions */,
 			);
 			buildRules = (
@@ -169,9 +173,11 @@
 				LastUpgradeCheck = 1500;
 				TargetAttributes = {
 					375B1B1DAF1AA719790E3F09 = {
+						DevelopmentTeam = DYV98L7V4B;
 						ProvisioningStyle = Automatic;
 					};
 					D9D447F136199A92C0CA8AC3 = {
+						DevelopmentTeam = DYV98L7V4B;
 						ProvisioningStyle = Automatic;
 					};
 				};
@@ -195,6 +201,17 @@
 			);
 		};
 /* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		4E24224CC348C6516830C991 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				308C53EAACBD531746F8C5FB /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
 		14EF719133E61563D9B93CB4 /* Sources */ = {

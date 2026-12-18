@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -202,6 +203,27 @@ active_viewer_src_lang: str = ""
 ollama_restart_lock = asyncio.Lock()
 _last_ollama_restart_ts: float = 0.0
 recent_captions: deque[dict[str, Any]] = deque(maxlen=300)
+broadcast_sockets: set[WebSocket] = set()
+relay_diag: dict[str, Any] = {
+    "broadcastConnected": False,
+    "broadcastConnectCount": 0,
+    "broadcastLastConnectAt": None,
+    "broadcastLastDisconnectAt": None,
+    "broadcastChunks": 0,
+    "broadcastBytes": 0,
+    "broadcastLastRms": 0.0,
+    "broadcastMaxRms": 0.0,
+    "broadcastLastAudioAt": None,
+    "broadcastLastDiag": None,
+    "viewerConnectCount": 0,
+    "authFailCount": 0,
+    "lastWhisperAt": None,
+    "lastCaptionText": "",
+}
+
+
+def _diag_log(message: str) -> None:
+    print(f"[{time.strftime('%H:%M:%S')}] [diag] {message}", file=sys.stderr, flush=True)
 
 
 def _append_caption_log(entry: dict[str, Any]) -> None:
@@ -393,6 +415,17 @@ async def debug_recent(request: Request, limit: int = 30) -> Response:
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     clamped = max(1, min(limit, 100))
     return JSONResponse({"items": list(recent_captions)[-clamped:]})
+
+
+@app.get("/debug/state", response_model=None)
+async def debug_state(request: Request) -> Response:
+    if not verify_token(_extract_request_token(request)):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    return JSONResponse({
+        **relay_diag,
+        "viewerCount": len(viewer_sockets),
+        "activeViewerSrcLang": active_viewer_src_lang,
+    })
 
 
 def _normalize_whisper_lang(src_lang: str) -> str | None:
@@ -901,6 +934,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             pass
 
         if not authenticated:
+            relay_diag["authFailCount"] += 1
+            _diag_log(f"ws auth failed role={role} count={relay_diag['authFailCount']}")
             try:
                 await websocket.send_json({
                     "type": "status",
@@ -921,23 +956,40 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             return
         if role == "viewer" and new_role != "viewer":
             viewer_sockets.discard(websocket)
+        if role == "broadcast" and new_role != "broadcast":
+            broadcast_sockets.discard(websocket)
+            relay_diag["broadcastConnected"] = bool(broadcast_sockets)
         role = new_role
         if role == "viewer":
             viewer_sockets.add(websocket)
+            relay_diag["viewerConnectCount"] += 1
             if src_lang:
                 active_viewer_src_lang = src_lang
+            _diag_log(f"viewer connected total={len(viewer_sockets)} srcLang={active_viewer_src_lang}")
             await websocket.send_json({
                 "type": "status",
                 "level": "ok",
                 "message": "자막 수신 대기 중...",
             })
-        elif role == "broadcast" and not broadcast_announced:
-            broadcast_announced = True
-            await broadcast_to_viewers({
-                "type": "status",
-                "level": "ok",
-                "message": "화면 방송이 연결되었습니다.",
-            })
+            if relay_diag["broadcastConnected"]:
+                await websocket.send_json({
+                    "type": "status",
+                    "level": "ok",
+                    "message": "화면 방송이 연결되었습니다.",
+                })
+        elif role == "broadcast":
+            broadcast_sockets.add(websocket)
+            relay_diag["broadcastConnected"] = True
+            relay_diag["broadcastConnectCount"] += 1
+            relay_diag["broadcastLastConnectAt"] = time.strftime("%H:%M:%S")
+            _diag_log(f"broadcast connected count={relay_diag['broadcastConnectCount']} srcLang={active_viewer_src_lang or src_lang}")
+            if not broadcast_announced:
+                broadcast_announced = True
+                await broadcast_to_viewers({
+                    "type": "status",
+                    "level": "ok",
+                    "message": "화면 방송이 연결되었습니다.",
+                })
 
     if mlx_whisper is None:
         await websocket.send_json({
@@ -963,6 +1015,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     vad_state = VADState()
     last_interim_time = time.monotonic()
+    last_audio_log_ts = 0.0
+    local_audio_chunks = 0
     context_history: list[str] = []
     warned_ollama = False
     last_translated_original = ""
@@ -1002,6 +1056,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             })
             return
         whisper_ms = int((time.monotonic() - t_whisper0) * 1000)
+        relay_diag["lastWhisperAt"] = time.strftime("%H:%M:%S")
 
         if _is_hallucination(raw_text):
             if raw_text.strip():
@@ -1067,6 +1122,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if len(context_history) > 3:
                 context_history.pop(0)
 
+        relay_diag["lastCaptionText"] = translated
         await emit_payload({
             "type": "caption",
             "text": translated,
@@ -1142,6 +1198,16 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                         requested_ollama_model
                     )
                     warned_ollama = False
+                elif data.get("type") == "diag":
+                    relay_diag["broadcastLastDiag"] = data
+                    _diag_log(f"diag ({role}): {json.dumps(data, ensure_ascii=False)}")
+                    user_msg = str(data.get("userMessage") or "").strip()
+                    if user_msg:
+                        await broadcast_to_viewers({
+                            "type": "status",
+                            "level": str(data.get("level") or "info"),
+                            "message": user_msg,
+                        })
                 continue
 
             if role == "viewer":
@@ -1157,6 +1223,22 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
             vad_result = process_vad_frame(vad_state, samples)
             now = time.monotonic()
+            local_audio_chunks += 1
+            if role == "broadcast":
+                relay_diag["broadcastChunks"] += 1
+                relay_diag["broadcastBytes"] += len(pcm_bytes)
+                relay_diag["broadcastLastRms"] = round(float(vad_result.rms), 5)
+                relay_diag["broadcastMaxRms"] = round(
+                    max(float(relay_diag["broadcastMaxRms"]), float(vad_result.rms)), 5
+                )
+                relay_diag["broadcastLastAudioAt"] = time.strftime("%H:%M:%S")
+                if local_audio_chunks == 1 or now - last_audio_log_ts >= 5.0:
+                    last_audio_log_ts = now
+                    _diag_log(
+                        f"broadcast audio chunks={relay_diag['broadcastChunks']} "
+                        f"rms={vad_result.rms:.5f} max_rms={relay_diag['broadcastMaxRms']:.5f} "
+                        f"thr={vad_result.threshold:.5f} speech={vad_state.speech_detected}"
+                    )
 
             if vad_result.speech_started:
                 last_interim_time = now
@@ -1200,11 +1282,17 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             pass
         if role == "viewer":
             viewer_sockets.discard(websocket)
+            _diag_log(f"viewer disconnected remaining={len(viewer_sockets)}")
             if not viewer_sockets:
                 active_viewer_src_lang = ""
-        elif role == "broadcast" and broadcast_announced:
-            await broadcast_to_viewers({
-                "type": "status",
-                "level": "warn",
-                "message": "화면 방송이 종료되었습니다.",
-            })
+        elif role == "broadcast":
+            broadcast_sockets.discard(websocket)
+            relay_diag["broadcastConnected"] = bool(broadcast_sockets)
+            relay_diag["broadcastLastDisconnectAt"] = time.strftime("%H:%M:%S")
+            _diag_log(f"broadcast disconnected active={len(broadcast_sockets)}")
+            if broadcast_announced:
+                await broadcast_to_viewers({
+                    "type": "status",
+                    "level": "warn",
+                    "message": "화면 방송이 종료되었습니다.",
+                })

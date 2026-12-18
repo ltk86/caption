@@ -5,6 +5,30 @@ import CoreVideo
 import SwiftUI
 import UIKit
 
+enum PiPFontSize: String, CaseIterable, Identifiable {
+    case small
+    case medium
+    case large
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .small: return "작게"
+        case .medium: return "보통"
+        case .large: return "크게"
+        }
+    }
+
+    var basePointSize: CGFloat {
+        switch self {
+        case .small: return 36
+        case .medium: return 44
+        case .large: return 52
+        }
+    }
+}
+
 final class PiPLayerHostView: UIView {
     override class var layerClass: AnyClass {
         AVSampleBufferDisplayLayer.self
@@ -43,11 +67,16 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
 
     private var currentPrevLine: String = ""
     private var currentCurLine: String = "자막 대기 중..."
+    private var currentOriginal: String = ""
+    private var currentStatusHint: String = "자막 대기 중..."
+    private var hasSubtitle: Bool = false
     private var currentIsFinal: Bool = true
-    private var frameCounter: Int64 = 0
+    private var fontSizeOption: PiPFontSize = .medium
+    private var showOriginal: Bool = false
+    private var lastPts: CMTime = .invalid
 
-    private let renderWidth: Int = 720
-    private let renderHeight: Int = 240
+    private let renderWidth: Int = 960
+    private let renderHeight: Int = 300
 
     func attach(layer: AVSampleBufferDisplayLayer) {
         if displayLayer === layer { return }
@@ -86,11 +115,36 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
         startHeartbeat()
     }
 
-    func updateSubtitle(prevLine: String, curLine: String, isFinal: Bool) {
+    func applyStyle(fontSize: PiPFontSize, showOriginal: Bool) {
+        fontSizeOption = fontSize
+        self.showOriginal = showOriginal
+        enqueueCurrentFrame(flushFirst: true)
+    }
+
+    func updateSubtitle(prevLine: String, curLine: String, original: String, isFinal: Bool) {
         currentPrevLine = prevLine
-        currentCurLine = curLine.isEmpty ? "자막 대기 중..." : curLine
-        currentIsFinal = isFinal
-        enqueueCurrentFrame()
+        currentOriginal = original
+        if curLine.isEmpty {
+            hasSubtitle = false
+            currentCurLine = currentStatusHint
+            currentIsFinal = false
+        } else {
+            hasSubtitle = true
+            currentCurLine = curLine
+            currentIsFinal = isFinal
+        }
+        enqueueCurrentFrame(flushFirst: true)
+    }
+
+    func updateStatusHint(_ hint: String) {
+        let trimmed = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        currentStatusHint = trimmed
+        if !hasSubtitle {
+            currentCurLine = trimmed
+            currentIsFinal = false
+            enqueueCurrentFrame(flushFirst: true)
+        }
     }
 
     func startPiP() {
@@ -127,14 +181,15 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
         }
     }
 
-    private func enqueueCurrentFrame() {
+    private func enqueueCurrentFrame(flushFirst: Bool = false) {
         guard let layer = displayLayer else { return }
-        if layer.status == .failed {
+        if flushFirst || layer.status == .failed {
             layer.flush()
         }
         guard let pixelBuffer = renderSubtitlePixelBuffer(
             prevLine: currentPrevLine,
             curLine: currentCurLine,
+            original: currentOriginal,
             isFinal: currentIsFinal
         ) else { return }
 
@@ -142,7 +197,12 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
         layer.enqueue(sampleBuffer)
     }
 
-    private func renderSubtitlePixelBuffer(prevLine: String, curLine: String, isFinal: Bool) -> CVPixelBuffer? {
+    private func renderSubtitlePixelBuffer(
+        prevLine: String,
+        curLine: String,
+        original: String,
+        isFinal: Bool
+    ) -> CVPixelBuffer? {
         var pixelBuffer: CVPixelBuffer?
         let attrs: [String: Any] = [
             kCVPixelBufferCGImageCompatibilityKey as String: true,
@@ -176,8 +236,27 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
             bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
         ) else { return nil }
 
-        ctx.setFillColor(red: 11/255, green: 11/255, blue: 15/255, alpha: 1.0)
-        ctx.fill(CGRect(x: 0, y: 0, width: renderWidth, height: renderHeight))
+        let topColor = UIColor(red: 16/255, green: 19/255, blue: 28/255, alpha: 1.0).cgColor
+        let bottomColor = UIColor(red: 9/255, green: 11/255, blue: 16/255, alpha: 1.0).cgColor
+        if let gradient = CGGradient(
+            colorsSpace: colorSpace,
+            colors: [bottomColor, topColor] as CFArray,
+            locations: [0.0, 1.0]
+        ) {
+            ctx.drawLinearGradient(
+                gradient,
+                start: CGPoint(x: 0, y: 0),
+                end: CGPoint(x: 0, y: CGFloat(renderHeight)),
+                options: []
+            )
+        } else {
+            ctx.setFillColor(red: 11/255, green: 11/255, blue: 15/255, alpha: 1.0)
+            ctx.fill(CGRect(x: 0, y: 0, width: renderWidth, height: renderHeight))
+        }
+
+        // 상단 미세 하이라이트 보더
+        ctx.setFillColor(UIColor(white: 1.0, alpha: 0.14).cgColor)
+        ctx.fill(CGRect(x: 0, y: CGFloat(renderHeight) - 2, width: CGFloat(renderWidth), height: 2))
 
         // UIKit 텍스트 좌표계(좌상단 원점)로 맞추기 위해 뒤집기
         ctx.translateBy(x: 0, y: CGFloat(renderHeight))
@@ -186,36 +265,81 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
         UIGraphicsPushContext(ctx)
         defer { UIGraphicsPopContext() }
 
-        let paragraph = NSMutableParagraphStyle()
-        paragraph.alignment = .center
-        paragraph.lineBreakMode = .byTruncatingHead
-
-        let sidePadding: CGFloat = 24
+        let sidePadding: CGFloat = 34
         let usableWidth = CGFloat(renderWidth) - sidePadding * 2
 
-        if !prevLine.isEmpty {
-            let prevAttrs: [NSAttributedString.Key: Any] = [
+        let secondaryText: String
+        if showOriginal && !original.isEmpty {
+            secondaryText = original
+        } else {
+            secondaryText = prevLine
+        }
+
+        if !secondaryText.isEmpty {
+            let secParagraph = NSMutableParagraphStyle()
+            secParagraph.alignment = .center
+            secParagraph.lineBreakMode = .byTruncatingTail
+
+            let secColor = (showOriginal && !original.isEmpty)
+                ? UIColor(red: 0.52, green: 0.80, blue: 0.98, alpha: 0.88)
+                : UIColor(white: 1.0, alpha: 0.58)
+
+            let secAttrs: [NSAttributedString.Key: Any] = [
                 .font: UIFont.systemFont(ofSize: 24, weight: .medium),
-                .foregroundColor: UIColor(white: 1.0, alpha: 0.55),
-                .paragraphStyle: paragraph
+                .foregroundColor: secColor,
+                .paragraphStyle: secParagraph
             ]
-            let prevRect = CGRect(x: sidePadding, y: 26, width: usableWidth, height: 34)
-            NSAttributedString(string: prevLine, attributes: prevAttrs).draw(in: prevRect)
+            let secRect = CGRect(x: sidePadding, y: 26, width: usableWidth, height: 34)
+            NSAttributedString(string: secondaryText, attributes: secAttrs).draw(in: secRect)
         }
 
         let mainParagraph = NSMutableParagraphStyle()
         mainParagraph.alignment = .center
         mainParagraph.lineBreakMode = .byWordWrapping
+        mainParagraph.lineSpacing = 4
 
-        let mainColor: UIColor = isFinal ? .white : UIColor(white: 0.80, alpha: 1.0)
-        let curAttrs: [NSAttributedString.Key: Any] = [
-            .font: UIFont.systemFont(ofSize: 34, weight: .bold),
-            .foregroundColor: mainColor,
-            .paragraphStyle: mainParagraph
-        ]
-        let curTop: CGFloat = prevLine.isEmpty ? 72 : 76
-        let curRect = CGRect(x: sidePadding, y: curTop, width: usableWidth, height: CGFloat(renderHeight) - curTop - 16)
-        NSAttributedString(string: curLine, attributes: curAttrs).draw(in: curRect)
+        let shadow = NSShadow()
+        shadow.shadowColor = UIColor.black.withAlphaComponent(0.75)
+        shadow.shadowBlurRadius = 6
+        shadow.shadowOffset = CGSize(width: 0, height: 2)
+
+        let mainColor: UIColor = isFinal ? .white : UIColor(white: 0.86, alpha: 1.0)
+        let curTop: CGFloat = secondaryText.isEmpty ? 46 : 74
+        let maxBoxHeight = CGFloat(renderHeight) - curTop - 22
+
+        var pointSize = fontSizeOption.basePointSize
+        var fittedAttrs: [NSAttributedString.Key: Any] = [:]
+        var fittedSize = CGSize.zero
+
+        while pointSize >= 26 {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: pointSize, weight: .bold),
+                .foregroundColor: mainColor,
+                .paragraphStyle: mainParagraph,
+                .shadow: shadow
+            ]
+            let rect = NSString(string: curLine).boundingRect(
+                with: CGSize(width: usableWidth, height: .greatestFiniteMagnitude),
+                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                attributes: attrs,
+                context: nil
+            )
+            fittedAttrs = attrs
+            fittedSize = rect.size
+            if ceil(rect.height) <= maxBoxHeight {
+                break
+            }
+            pointSize -= 3
+        }
+
+        let verticalOffset = max(0, (maxBoxHeight - ceil(fittedSize.height)) * 0.45)
+        let curRect = CGRect(
+            x: sidePadding,
+            y: curTop + verticalOffset,
+            width: usableWidth,
+            height: maxBoxHeight - verticalOffset
+        )
+        NSAttributedString(string: curLine, attributes: fittedAttrs).draw(in: curRect)
 
         return pb
     }
@@ -229,10 +353,22 @@ final class SubtitlePiPManager: NSObject, ObservableObject {
         )
         guard fmtStatus == noErr, let formatDescription else { return nil }
 
-        frameCounter += 1
-        let pts = CMTime(value: frameCounter, timescale: 30)
+        var pts: CMTime
+        if let tb = displayLayer?.controlTimebase {
+            pts = CMTimebaseGetTime(tb)
+        } else {
+            pts = CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        if !pts.isValid || pts.isIndefinite {
+            pts = CMClockGetTime(CMClockGetHostTimeClock())
+        }
+        if lastPts.isValid && CMTimeCompare(pts, lastPts) <= 0 {
+            pts = CMTimeAdd(lastPts, CMTime(value: 1, timescale: 1000))
+        }
+        lastPts = pts
+
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 1),
+            duration: CMTime(value: 1, timescale: 30),
             presentationTimeStamp: pts,
             decodeTimeStamp: .invalid
         )
