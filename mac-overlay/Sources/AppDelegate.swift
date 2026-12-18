@@ -569,15 +569,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.settings.savedToken = token
                 self.settings.tokenFilePath = tokenPath
                 self.settings.autoStart = autoStart
-                self.syncMenuState()
 
                 let newToken = self.settings.resolveAccessToken()
                 if self.isRunning && (oldURL != self.settings.serverURL || oldToken != newToken) {
-                    self.webSocketClient.start(
-                        urlString: self.settings.serverURL,
-                        token: newToken,
-                        srcLang: self.settings.srcLang
-                    )
+                    self.stopSession(keepStatus: true)
+                    self.startSession()
+                } else {
+                    self.syncMenuState()
                 }
             }
             settingsWindowController = controller

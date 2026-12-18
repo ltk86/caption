@@ -36,15 +36,41 @@ final class OverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 
     func restoreOrPositionDefaultFrame() {
-        if !setFrameUsingName(Self.frameAutosaveKey) {
-            let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 100, y: 100, width: 1280, height: 720)
-            let width = min(760.0, max(320.0, visible.width * 0.6))
-            let height: CGFloat = 156.0
-            let originX = visible.midX - width / 2.0
-            let originY = visible.minY + 48.0
-            setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: false)
+        let restored = setFrameUsingName(Self.frameAutosaveKey)
+        if !restored {
+            applyDefaultFrame()
+        } else if !isFrameVisibleOnAnyScreen(frame) {
+            applyDefaultFrame()
+            saveFrame(usingName: Self.frameAutosaveKey)
         }
         _ = setFrameAutosaveName(Self.frameAutosaveKey)
+    }
+
+    private func applyDefaultFrame() {
+        let visible = NSScreen.main?.visibleFrame
+            ?? NSScreen.screens.first?.visibleFrame
+            ?? NSRect(x: 100, y: 100, width: 1280, height: 720)
+        let width = min(760.0, max(320.0, visible.width * 0.6))
+        let height: CGFloat = 156.0
+        let originX = visible.midX - width / 2.0
+        let originY = visible.minY + 48.0
+        setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: false)
+    }
+
+    private func isFrameVisibleOnAnyScreen(_ rect: NSRect) -> Bool {
+        guard rect.width >= minSize.width, rect.height >= minSize.height else {
+            return false
+        }
+        let minVisibleSpan: CGFloat = 40.0
+        for screen in NSScreen.screens {
+            let intersection = rect.intersection(screen.visibleFrame)
+            if !intersection.isNull
+                && intersection.width >= minVisibleSpan
+                && intersection.height >= minVisibleSpan {
+                return true
+            }
+        }
+        return false
     }
 }
 

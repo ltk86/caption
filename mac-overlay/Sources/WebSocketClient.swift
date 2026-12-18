@@ -1,11 +1,14 @@
 import Foundation
 
 final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTaskDelegate {
+    private static let maxPendingSends = 20
+
     var onCaption: ((_ text: String, _ original: String?, _ isFinal: Bool) -> Void)?
     var onStatus: ((_ level: StatusLevel, _ message: String) -> Void)?
     var onAuthFailed: (() -> Void)?
     var onConnectionStateChanged: ((_ connected: Bool) -> Void)?
 
+    private let stateLock = NSLock()
     private var session: URLSession!
     private var webSocketTask: URLSessionWebSocketTask?
     private var reconnectWorkItem: DispatchWorkItem?
@@ -13,6 +16,8 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
     private var isRunning = false
     private var isOpen = false
     private var connectionID = 0
+    private var pendingSendCount = 0
+    private var didLogSendDrop = false
     private var reconnectAttempt = 0
 
     private var serverURLString = AppSettings.defaultServerURL
@@ -31,7 +36,9 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
         self.serverURLString = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         self.token = token.trimmingCharacters(in: .whitespacesAndNewlines)
         self.srcLang = srcLang
+        stateLock.lock()
         self.isRunning = true
+        stateLock.unlock()
         self.reconnectAttempt = 0
         connectNow()
     }
@@ -47,30 +54,64 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
 
     func updateLanguage(_ newLang: String) {
         self.srcLang = newLang
-        if isRunning && isOpen {
-            sendConfig()
+        stateLock.lock()
+        let task = (isRunning && isOpen) ? webSocketTask : nil
+        stateLock.unlock()
+        if let task = task {
+            sendConfig(on: task)
         }
     }
 
     func sendPCM(_ data: Data) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isRunning, self.isOpen, let task = self.webSocketTask else {
-                return
+        let taskToSend: URLSessionWebSocketTask
+        let activeConnectionID: Int
+        var shouldLogDrop = false
+
+        stateLock.lock()
+        guard isRunning, isOpen, let task = webSocketTask else {
+            stateLock.unlock()
+            return
+        }
+        if pendingSendCount >= Self.maxPendingSends {
+            if !didLogSendDrop {
+                didLogSendDrop = true
+                shouldLogDrop = true
             }
-            task.send(.data(data)) { _ in }
+            stateLock.unlock()
+            if shouldLogDrop {
+                NSLog("[WebSocketClient] 전송 대기 청크가 %d개를 넘어 새 오디오 청크를 버립니다.", Self.maxPendingSends)
+            }
+            return
+        }
+        pendingSendCount += 1
+        taskToSend = task
+        activeConnectionID = connectionID
+        stateLock.unlock()
+
+        taskToSend.send(.data(data)) { [weak self] _ in
+            guard let self = self else { return }
+            self.stateLock.lock()
+            if self.connectionID == activeConnectionID && self.pendingSendCount > 0 {
+                self.pendingSendCount -= 1
+            }
+            self.stateLock.unlock()
         }
     }
 
     private func stopInternal(resetCallbacks: Bool) {
+        stateLock.lock()
         isRunning = false
         isOpen = false
         connectionID += 1
+        pendingSendCount = 0
+        didLogSendDrop = false
+        let task = webSocketTask
+        webSocketTask = nil
+        stateLock.unlock()
+
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        if let task = webSocketTask {
-            webSocketTask = nil
-            task.cancel(with: .normalClosure, reason: nil)
-        }
+        task?.cancel(with: .normalClosure, reason: nil)
         onConnectionStateChanged?(false)
         if resetCallbacks {
             onCaption = nil
@@ -97,10 +138,18 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
     }
 
     private func connectNow() {
-        guard isRunning else { return }
+        stateLock.lock()
+        let running = isRunning
+        stateLock.unlock()
+        guard running else { return }
 
         guard let url = buildConnectionURL() else {
+            stateLock.lock()
             isRunning = false
+            isOpen = false
+            pendingSendCount = 0
+            didLogSendDrop = false
+            stateLock.unlock()
             onStatus?(.error, "올바른 서버 주소(ws:// 또는 wss://)를 설정해 주세요.")
             return
         }
@@ -108,20 +157,28 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
 
+        let task = session.webSocketTask(with: url)
+        stateLock.lock()
+        guard isRunning else {
+            stateLock.unlock()
+            task.cancel()
+            return
+        }
         connectionID += 1
         let activeID = connectionID
         isOpen = false
+        pendingSendCount = 0
+        didLogSendDrop = false
+        self.webSocketTask = task
+        stateLock.unlock()
 
         onStatus?(.info, "서버 연결 중...")
 
-        let task = session.webSocketTask(with: url)
-        self.webSocketTask = task
         task.resume()
         receiveNext(for: task, connectionID: activeID)
     }
 
-    private func sendConfig() {
-        guard let task = webSocketTask else { return }
+    private func sendConfig(on task: URLSessionWebSocketTask) {
         let payload: [String: String] = [
             "type": "config",
             "srcLang": srcLang,
@@ -137,11 +194,12 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
     private func receiveNext(for task: URLSessionWebSocketTask, connectionID activeID: Int) {
         task.receive { [weak self] result in
             DispatchQueue.main.async {
-                guard let self = self,
-                      self.connectionID == activeID,
-                      self.webSocketTask === task else {
-                    return
-                }
+                guard let self = self else { return }
+                self.stateLock.lock()
+                let isCurrent = (self.connectionID == activeID && self.webSocketTask === task)
+                self.stateLock.unlock()
+                guard isCurrent else { return }
+
                 switch result {
                 case .success(let message):
                     if case .string(let text) = message {
@@ -181,15 +239,27 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
     }
 
     private func handleDisconnect(for task: URLSessionTask, closeCode: Int) {
-        guard self.webSocketTask === task else { return }
+        stateLock.lock()
+        guard self.webSocketTask === task else {
+            stateLock.unlock()
+            return
+        }
         self.webSocketTask = nil
         self.isOpen = false
+        self.connectionID += 1
+        self.pendingSendCount = 0
+        self.didLogSendDrop = false
+        let shouldReconnect = self.isRunning
+        if shouldReconnect && closeCode == 4401 {
+            self.isRunning = false
+        }
+        stateLock.unlock()
+
         onConnectionStateChanged?(false)
 
-        guard isRunning else { return }
+        guard shouldReconnect else { return }
 
         if closeCode == 4401 {
-            isRunning = false
             onStatus?(.error, "비밀번호 확인 (서버 인증 실패: 4401)")
             onAuthFailed?()
             return
@@ -214,10 +284,24 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
         webSocketTask: URLSessionWebSocketTask,
         didOpenWithProtocol protocolName: String?
     ) {
-        guard self.webSocketTask === webSocketTask, isRunning else { return }
+        stateLock.lock()
+        let canOpen = (self.webSocketTask === webSocketTask && isRunning)
+        stateLock.unlock()
+        guard canOpen else { return }
+
+        sendConfig(on: webSocketTask)
+
+        stateLock.lock()
+        guard self.webSocketTask === webSocketTask, isRunning else {
+            stateLock.unlock()
+            return
+        }
         isOpen = true
+        pendingSendCount = 0
+        didLogSendDrop = false
+        stateLock.unlock()
+
         onConnectionStateChanged?(true)
-        sendConfig()
     }
 
     func urlSession(
@@ -234,7 +318,7 @@ final class WebSocketClient: NSObject, URLSessionWebSocketDelegate, URLSessionTa
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        let code = webSocketTask?.closeCode.rawValue ?? 0
+        let code = (task as? URLSessionWebSocketTask)?.closeCode.rawValue ?? 0
         handleDisconnect(for: task, closeCode: code)
     }
 }

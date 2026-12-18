@@ -26,7 +26,9 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var silenceTimer: DispatchSourceTimer?
     private var lastNonSilentUptime: TimeInterval = 0
     private var silenceWarningSent = false
+    private let tokenLock = NSLock()
     private var sessionToken: Int = 0
+    private var activeToken: Int = 0
     private var isActive = false
 
     override init() {
@@ -40,8 +42,14 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func start() {
+        let token = advanceSessionToken()
+
         if !CGPreflightScreenCaptureAccess() {
             _ = CGRequestScreenCaptureAccess()
+            audioQueue.async { [weak self] in
+                guard let self = self, self.currentSessionToken() == token else { return }
+                self.stopInternal()
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.onPermissionRequired?(Self.permissionGuideMessage)
             }
@@ -49,10 +57,9 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
 
         audioQueue.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.currentSessionToken() == token else { return }
             self.stopInternal()
-            self.sessionToken += 1
-            let currentToken = self.sessionToken
+            self.activeToken = token
             self.isActive = true
             self.lastNonSilentUptime = ProcessInfo.processInfo.systemUptime
             self.silenceWarningSent = false
@@ -60,18 +67,42 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.converter = nil
 
             Task {
-                await self.setupAndStartStream(token: currentToken)
+                await self.setupAndStartStream(token: token)
             }
         }
     }
 
     func stop() {
+        let token = advanceSessionToken()
         audioQueue.async { [weak self] in
-            self?.stopInternal()
+            guard let self = self, self.currentSessionToken() == token else { return }
+            self.stopInternal()
         }
     }
 
+    private func advanceSessionToken() -> Int {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        sessionToken += 1
+        return sessionToken
+    }
+
+    private func currentSessionToken() -> Int {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return sessionToken
+    }
+
+    private func advanceSessionToken(ifMatches expected: Int) -> Bool {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        guard sessionToken == expected else { return false }
+        sessionToken += 1
+        return true
+    }
+
     private func setupAndStartStream(token: Int) async {
+        guard currentSessionToken() == token else { return }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(
                 false,
@@ -100,7 +131,10 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
             let shouldProceed: Bool = await withCheckedContinuation { continuation in
                 audioQueue.async { [weak self] in
-                    guard let self = self, self.isActive, self.sessionToken == token else {
+                    guard let self = self,
+                          self.isActive,
+                          self.activeToken == token,
+                          self.currentSessionToken() == token else {
                         continuation.resume(returning: false)
                         return
                     }
@@ -114,7 +148,10 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             try await newStream.startCapture()
 
             audioQueue.async { [weak self] in
-                guard let self = self, self.isActive, self.sessionToken == token else {
+                guard let self = self,
+                      self.isActive,
+                      self.activeToken == token,
+                      self.currentSessionToken() == token else {
                     Task {
                         try? await newStream.stopCapture()
                     }
@@ -126,7 +163,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         } catch {
             if isPermissionError(error) {
                 audioQueue.async { [weak self] in
-                    guard let self = self, self.sessionToken == token else { return }
+                    guard let self = self, self.advanceSessionToken(ifMatches: token) else { return }
                     self.stopInternal()
                     DispatchQueue.main.async {
                         self.onPermissionRequired?(Self.permissionGuideMessage)
@@ -140,7 +177,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func stopInternal() {
         isActive = false
-        sessionToken += 1
+        activeToken = 0
         silenceTimer?.cancel()
         silenceTimer = nil
         pendingSamples.removeAll(keepingCapacity: false)
@@ -166,7 +203,12 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let timer = DispatchSource.makeTimerSource(queue: audioQueue)
         timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
         timer.setEventHandler { [weak self] in
-            guard let self = self, self.isActive, self.sessionToken == token else { return }
+            guard let self = self,
+                  self.isActive,
+                  self.activeToken == token,
+                  self.currentSessionToken() == token else {
+                return
+            }
             let silentElapsed = ProcessInfo.processInfo.systemUptime - self.lastNonSilentUptime
             if silentElapsed >= Self.silenceThresholdSeconds && !self.silenceWarningSent {
                 self.silenceWarningSent = true
@@ -181,7 +223,7 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private func notifyError(token: Int, message: String) {
         audioQueue.async { [weak self] in
-            guard let self = self, self.sessionToken == token else { return }
+            guard let self = self, self.advanceSessionToken(ifMatches: token) else { return }
             self.stopInternal()
             DispatchQueue.main.async {
                 self.onCaptureError?(message)
@@ -216,6 +258,8 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         of type: SCStreamOutputType
     ) {
         guard isActive,
+              self.stream === stream,
+              currentSessionToken() == activeToken,
               type == .audio,
               CMSampleBufferIsValid(sampleBuffer),
               CMSampleBufferDataIsReady(sampleBuffer) else {
@@ -306,8 +350,9 @@ final class SystemAudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
         audioQueue.async { [weak self] in
             guard let self = self, self.isActive, self.stream === stream else { return }
-            let token = self.sessionToken
+            let token = self.activeToken
             if self.isPermissionError(error) {
+                guard self.advanceSessionToken(ifMatches: token) else { return }
                 self.stopInternal()
                 DispatchQueue.main.async {
                     self.onPermissionRequired?(Self.permissionGuideMessage)
