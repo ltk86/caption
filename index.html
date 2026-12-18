@@ -283,10 +283,13 @@
       <option value="custom">직접 입력...</option>
     </select>
     <input id="customLang" placeholder="예: nl-NL (네덜란드어)" style="display:none;">
-    <select id="audioSource">
-      <option value="mic">오디오 입력: 마이크(스피커 소리를 다시 듣기)</option>
-      <option value="display">오디오 입력: 화면/탭 오디오 공유(크롬 전용, 더 깨끗함)</option>
-    </select>
+    <div class="pip-font-setting">
+      <select id="audioSource">
+        <option value="mic">오디오 입력: 마이크(스피커 소리를 다시 듣기)</option>
+        <option value="display">오디오 입력: 화면 공유 오디오(크롬 전용, 전체 화면 추천)</option>
+      </select>
+      <div id="displayAudioNote" class="pip-font-note" style="display:none;">공유 창에서 '전체 화면'을 고르고 '시스템 오디오도 공유'를 켜세요. 탭을 공유하면 영상 전체화면이 탭 크기로 제한됩니다.</div>
+    </div>
     <div class="pip-font-setting">
       <select id="pipFontSize" aria-label="PIP 글자 크기">
         <option value="16">PIP 글자 크기: 16px (아주 작게)</option>
@@ -357,9 +360,11 @@ let isOpeningPip = false;
 let pipVideoResumeTimer = null;
 let pipVideoResumeBurstCount = 0;
 let pipVideoResumeBurstStart = 0;
-const PIP_VIDEO_RESUME_DEBOUNCE_MS = 100;
+const PIP_VIDEO_RESUME_DEBOUNCE_MS = 20;
 const PIP_VIDEO_RESUME_BURST_WINDOW_MS = 2000;
 const PIP_VIDEO_RESUME_MAX_BURST = 5;
+const TAB_SHARE_FULLSCREEN_NOTICE_MSG = '탭 공유 중에는 영상 전체화면이 탭 크기로 제한됩니다. 전체 화면 공유를 추천해요.';
+let pendingTabShareNotice = false;
 
 // PIP 글자 크기 및 창 상태 (Document PiP / Video PiP 공용)
 const PIP_FONT_SIZES = [16, 20, 24, 28, 32, 40];
@@ -704,6 +709,13 @@ function updateEngineUI() {
   const engine = document.getElementById('engine').value;
   document.getElementById('localOptions').style.display = engine === 'local' ? 'flex' : 'none';
   document.getElementById('azureOptions').style.display = engine === 'azure' ? 'flex' : 'none';
+}
+
+function updateAudioSourceUI() {
+  const audioSourceEl = document.getElementById('audioSource');
+  const noteEl = document.getElementById('displayAudioNote');
+  if (!audioSourceEl || !noteEl) return;
+  noteEl.style.display = audioSourceEl.value === 'display' ? 'block' : 'none';
 }
 
 function readStoredSettings() {
@@ -1074,6 +1086,50 @@ function clearPipVideoResumeTimer() {
     clearTimeout(pipVideoResumeTimer);
     pipVideoResumeTimer = null;
   }
+}
+
+function getMediaSession() {
+  if (typeof navigator === 'undefined' || !navigator.mediaSession) return null;
+  if (typeof navigator.mediaSession.setActionHandler !== 'function') return null;
+  return navigator.mediaSession;
+}
+
+function keepPipVideoPlaying() {
+  if (isAppleWebKitPip || isManualStop || !hasActiveSession()) return;
+  const ms = getMediaSession();
+  if (ms) {
+    try { ms.playbackState = 'playing'; } catch (e) {}
+  }
+  try {
+    const playPromise = pipVideoEl.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function registerPipMediaSession() {
+  if (isAppleWebKitPip) return;
+  const ms = getMediaSession();
+  if (!ms) return;
+  try {
+    ms.setActionHandler('play', () => {
+      keepPipVideoPlaying();
+    });
+    ms.setActionHandler('pause', () => {
+      keepPipVideoPlaying();
+    });
+    ms.playbackState = 'playing';
+  } catch (e) {}
+}
+
+function clearPipMediaSession() {
+  if (isAppleWebKitPip) return;
+  const ms = getMediaSession();
+  if (!ms) return;
+  try { ms.setActionHandler('play', null); } catch (e) {}
+  try { ms.setActionHandler('pause', null); } catch (e) {}
+  try { ms.playbackState = 'none'; } catch (e) {}
 }
 
 async function openPip({ silent = false } = {}) {
@@ -1661,12 +1717,13 @@ window.addEventListener('DOMContentLoaded', () => {
     const displayOpt = audioSelect.querySelector('option[value="display"]');
     if (displayOpt) {
       displayOpt.disabled = true;
-      displayOpt.textContent = '오디오 입력: 화면/탭 오디오 공유 (데스크톱 크롬 전용 · 현재 기기 미지원)';
+      displayOpt.textContent = '오디오 입력: 화면 공유 오디오 (데스크톱 크롬 전용 · 현재 기기 미지원)';
     }
     audioSelect.value = 'mic';
   }
 
   updateEngineUI();
+  updateAudioSourceUI();
   if (fromHash) {
     setStatus('링크에서 설정을 불러와 저장했습니다.', 'ok');
   }
@@ -1713,7 +1770,10 @@ document.getElementById('srcLang').addEventListener('change', (e) => {
   saveLocalSettings();
 });
 
-document.getElementById('audioSource').addEventListener('change', saveLocalSettings);
+document.getElementById('audioSource').addEventListener('change', () => {
+  updateAudioSourceUI();
+  saveLocalSettings();
+});
 document.getElementById('customLang').addEventListener('change', saveLocalSettings);
 ['localUrl', 'localToken'].forEach((id) => {
   const el = document.getElementById(id);
@@ -1887,17 +1947,33 @@ async function acquireAudioStream() {
     }
     let displayStream;
     try {
-      displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      displayStream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: 'monitor' },
+        audio: true,
+        systemAudio: 'include',
+        monitorTypeSurfaces: 'include',
+        selfBrowserSurface: 'exclude',
+        preferCurrentTab: false
+      });
     } catch (err) {
       throw new Error(describeMediaError(err, 'display'));
     }
     const audioTracks = displayStream.getAudioTracks();
     if (audioTracks.length === 0) {
       displayStream.getTracks().forEach(t => t.stop());
-      throw new Error('공유한 화면/탭에 오디오가 없습니다. 공유 창에서 "탭 오디오 공유"를 체크했는지 확인해주세요.');
+      throw new Error("공유에 소리가 없습니다. 공유 창에서 '시스템 오디오도 공유'(탭이면 '탭 오디오 공유')를 켰는지 확인해주세요.");
     }
+    const videoTracks = displayStream.getVideoTracks();
+    let displaySurface = null;
+    if (videoTracks.length > 0 && typeof videoTracks[0].getSettings === 'function') {
+      try {
+        const settings = videoTracks[0].getSettings();
+        displaySurface = settings && settings.displaySurface;
+      } catch (e) {}
+    }
+    pendingTabShareNotice = displaySurface === 'browser';
     // 화면 미리보기는 필요 없으니 비디오 트랙은 바로 정리
-    displayStream.getVideoTracks().forEach(t => t.stop());
+    videoTracks.forEach(t => t.stop());
     attachTrackEndedHandler(displayStream);
     return displayStream;
   }
@@ -1930,11 +2006,13 @@ function scheduleReconnect(reason) {
   if (reconnectTimer !== null || awaitingNetwork) return;
 
   if (isAuthErrorMessage(reason)) {
+    clearPipMediaSession();
     setStatus('인증 실패: 애저 키 또는 리전 설정을 확인해주세요.', 'error');
     return;
   }
 
   if (currentAudioSource === 'display' && !hasLiveAudioTrack(rawStream)) {
+    clearPipMediaSession();
     setStatus('화면/탭 공유가 종료되어 재연결할 수 없습니다. 중지 후 다시 시작해주세요.', 'error');
     return;
   }
@@ -1949,6 +2027,7 @@ function scheduleReconnect(reason) {
 
   reconnectAttempts++;
   if (reconnectAttempts > MAX_RECONNECT_ATTEMPTS) {
+    clearPipMediaSession();
     setStatus('연결이 끊어졌습니다(' + reason + '). 중지 후 다시 시작해주세요.', 'error');
     return;
   }
@@ -2017,8 +2096,14 @@ function enterCaptionView(statusMessage) {
     pipVideoEl.style.cssText = 'display:block;width:240px;height:135px;margin:0 auto 8px auto;border-radius:10px;background:#0b0b0f;border:1px solid #222;';
   }
   normalActiveStatusMsg = statusMessage;
-  setStatus(statusMessage, 'ok');
+  if (pendingTabShareNotice) {
+    pendingTabShareNotice = false;
+    setStatus(TAB_SHARE_FULLSCREEN_NOTICE_MSG, 'warn');
+  } else {
+    setStatus(statusMessage, 'ok');
+  }
   startPipStream();
+  registerPipMediaSession();
   requestWakeLock();
 }
 
@@ -2181,6 +2266,7 @@ async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}
     // 오디오를 받는 동안(특히 화면 공유 선택 창 대기 중) 사용자가 중지를 눌렀다면
     // 여기서 바로 정리하고 끝낸다 - 그대로 진행하면 중지 이후에 세션이 되살아난다.
     if (isManualStop) {
+      pendingTabShareNotice = false;
       stopMicStream();
       return autoPipPromise;
     }
@@ -2215,6 +2301,7 @@ async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}
       startMicSilenceMonitor(rawStream);
     }
   } catch (err) {
+    pendingTabShareNotice = false;
     if (recognizer) {
       try { recognizer.close(); } catch (e) {}
       recognizer = null;
@@ -2222,6 +2309,7 @@ async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}
     stopLocalAudioPipeline();
     stopMicSilenceMonitor();
     stopMicStream();
+    clearPipMediaSession();
     const msg = (err && err.message) ? err.message : String(err);
     setStatus('시작 실패: ' + msg, 'error');
   }
@@ -2289,6 +2377,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   currentSrcLang = srcLang;
   currentAudioSource = audioSource;
   isManualStop = false;
+  pendingTabShareNotice = false;
   reconnectAttempts = 0;
   lastWasFinal = false;
   finalText = '';
@@ -2330,8 +2419,10 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   if (document.getElementById('setup').style.display !== 'none') {
     isManualStop = true;
     earlyVideoPipSeq++;
+    pendingTabShareNotice = false;
     hidePipOverlay();
     stopMicSilenceMonitor();
+    clearPipMediaSession();
     if (isAppleWebKitPip) {
       resetNativeSubtitlePip();
     } else {
@@ -2403,6 +2494,12 @@ pipVideoEl.addEventListener('leavepictureinpicture', () => {
 });
 pipVideoEl.addEventListener('play', () => {
   clearPipVideoResumeTimer();
+  if (!isAppleWebKitPip && !isManualStop && hasActiveSession()) {
+    const ms = getMediaSession();
+    if (ms) {
+      try { ms.playbackState = 'playing'; } catch (e) {}
+    }
+  }
 });
 pipVideoEl.addEventListener('pause', () => {
   if (isAppleWebKitPip || isManualStop || !hasActiveSession() || !pipStreamStarted) return;
@@ -2516,12 +2613,14 @@ document.getElementById('pipBtn').addEventListener('click', async () => {
 document.getElementById('stopBtn').addEventListener('click', () => {
   isManualStop = true;
   earlyVideoPipSeq++;
+  pendingTabShareNotice = false;
   awaitingNetwork = false;
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
   clearPipVideoResumeTimer();
   pipVideoResumeBurstCount = 0;
   pipVideoResumeBurstStart = 0;
+  clearPipMediaSession();
   releaseWakeLock();
   stopLocalAudioPipeline();
   stopMicSilenceMonitor();
