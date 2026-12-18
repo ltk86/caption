@@ -323,7 +323,7 @@
     <button type="button" id="pipOverlayCloseBtn" class="pip-overlay-close-btn">닫기(이 창에서 보기)</button>
   </div>
 
-  <canvas id="capCanvas" width="800" height="320" style="position:fixed;bottom:0;left:0;width:2px;height:2px;opacity:0.01;pointer-events:none;"></canvas>
+  <canvas id="capCanvas" width="800" height="160" style="position:fixed;bottom:0;left:0;width:2px;height:2px;opacity:0.01;pointer-events:none;"></canvas>
 
 <script>
 let recognizer;
@@ -369,7 +369,7 @@ const PIP_PREV_FONT_RATIO = 0.85;
 const MAX_CAPTION_HISTORY = 50;
 const PIP_PLACEHOLDER_TEXT = '연결 중...';
 const DEFAULT_PIP_CANVAS_WIDTH = 800;
-const DEFAULT_PIP_CANVAS_HEIGHT = 320;
+const DEFAULT_PIP_CANVAS_HEIGHT = 160;
 const MAX_PIP_CANVAS_WIDTH = 1920;
 const MAX_PIP_CANVAS_HEIGHT = 1920;
 let pipFontSize = DEFAULT_PIP_FONT_SIZE;
@@ -761,8 +761,8 @@ function getPipPrevFontSize(fontSize = pipFontSize) {
 function getDocumentPipWindowSize(fontSize = pipFontSize) {
   const size = normalizePipFontSize(fontSize);
   const prevSize = getPipPrevFontSize(size);
-  // 현재 줄 2줄 + 지난 줄 1줄 + 간격 + 상하 패딩(16px)이 겨우 들어가는 기본 높이
-  const height = Math.ceil(size * 1.25 * 2 + prevSize * 1.25 + size * 0.25 + 16);
+  // 현재 줄 1줄 + 지난 줄 1줄 + 간격 + 상하 패딩(12px)이 들어가는 기본 높이
+  const height = Math.ceil(size * 1.25 + prevSize * 1.25 + size * 0.25 + 12);
   return {
     width: DOC_PIP_DEFAULT_WIDTH,
     height
@@ -877,7 +877,7 @@ function setupDocumentPipWindow(pipWin) {
   styleEl.textContent = [
     '* { box-sizing: border-box; }',
     'html, body { margin: 0; width: 100%; height: 100%; background: #000000; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; overflow: hidden; }',
-    'body { position: relative; padding: 8px 12px; overflow: hidden; }',
+    'body { position: relative; padding: 6px 12px; overflow: hidden; }',
     '.pip-caption { width: 100%; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; overflow: hidden; text-align: center; word-break: keep-all; overflow-wrap: break-word; }',
     '.pip-history { display: flex; flex-direction: column; gap: 0.2em; flex: 0 0 auto; margin-bottom: 0.25em; font-size: var(--pip-prev-font-size, 0.85em); }',
     '.pip-history:empty { display: none; }',
@@ -1243,7 +1243,7 @@ function getCanvasFontScale(canvas) {
       canvas.height / activeVideoPipWindow.height
     );
   }
-  // PiP 창이 닫혀 있을 때는 기본 800x320 기준(400x160 CSS px @ 2x) 배율 사용
+  // PiP 창이 닫혀 있을 때는 기본 800x160 기준(400x80 CSS px @ 2x) 배율 사용
   return Math.min(canvas.width / (DEFAULT_PIP_CANVAS_WIDTH / 2), canvas.height / (DEFAULT_PIP_CANVAS_HEIGHT / 2));
 }
 
@@ -1272,7 +1272,7 @@ function drawCaptionToCanvas(mainText, prevOrHistory) {
   const curGapSize = Math.round(mainFontSize * 0.25);
   const itemGapSize = Math.round(prevFontSize * 0.2);
   const padX = Math.round(12 * scale);
-  const padY = Math.round(8 * scale);
+  const padY = Math.round(6 * scale);
   const maxWidth = Math.max(40, w - padX * 2);
   const topLimit = padY;
   const bottomY = h - padY;
