@@ -967,14 +967,93 @@ function setupDocumentPipWindow(pipWin) {
   });
 }
 
+const PIP_OVERLAY_DOC_TITLE = '▶ 눌러서 자막 PIP 띄우기';
+let savedDocTitleBeforeOverlay = null;
+let earlyVideoPipSeq = 0;
+
 function showPipOverlay() {
   const overlay = document.getElementById('pipOverlay');
   if (overlay) overlay.style.display = 'flex';
+  if (savedDocTitleBeforeOverlay === null) {
+    savedDocTitleBeforeOverlay = document.title;
+  }
+  document.title = PIP_OVERLAY_DOC_TITLE;
 }
 
 function hidePipOverlay() {
   const overlay = document.getElementById('pipOverlay');
   if (overlay) overlay.style.display = 'none';
+  if (savedDocTitleBeforeOverlay !== null) {
+    document.title = savedDocTitleBeforeOverlay;
+    savedDocTitleBeforeOverlay = null;
+  }
+}
+
+function startEarlyVideoPip() {
+  if (isAppleWebKitPip) return null;
+  if (isNonIosPipOpen()) {
+    hidePipOverlay();
+    return { status: 'opened', promise: Promise.resolve(true) };
+  }
+  if (!document.pictureInPictureEnabled || typeof pipVideoEl.requestPictureInPicture !== 'function') {
+    return null;
+  }
+
+  // 클릭 활성화 안에서 동기적으로 캔버스 스트림과 초기 프레임("연결 중...")을 준비한다
+  if (!pipStreamStarted) {
+    const streamPromise = startPipStream();
+    if (streamPromise && typeof streamPromise.catch === 'function') {
+      streamPromise.catch(() => {});
+    }
+    if (!pipStreamStarted) {
+      return { status: 'failed', promise: Promise.resolve(false) };
+    }
+  } else {
+    drawCaptionToCanvas(lastCaptionText, captionHistory);
+    lastDrawnText = lastCaptionText;
+    lastDrawnPrevText = lastPrevText;
+    lastDrawnHistoryVersion = captionHistoryVersion;
+    if (pipVideoEl.paused && pipVideoEl.srcObject) {
+      const playPromise = pipVideoEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {});
+      }
+    }
+  }
+
+  const seq = ++earlyVideoPipSeq;
+  const state = { status: 'pending', promise: null };
+
+  let reqPromise;
+  try {
+    reqPromise = pipVideoEl.requestPictureInPicture();
+  } catch (err) {
+    state.status = 'failed';
+    state.promise = Promise.resolve(false);
+    return state;
+  }
+
+  state.promise = Promise.resolve(reqPromise).then((pipWindow) => {
+    if (isManualStop || seq !== earlyVideoPipSeq) {
+      if (isManualStop) {
+        closeNonIosPip();
+      }
+      state.status = 'failed';
+      return false;
+    }
+    state.status = 'opened';
+    if (pipWindow) {
+      attachVideoPipWindow(pipWindow);
+    }
+    setPipBtnLabel(true);
+    hidePipOverlay();
+    return true;
+  }, () => {
+    state.status = 'failed';
+    return false;
+  });
+
+  return state;
 }
 
 function canAttemptNonIosPip() {
@@ -1457,7 +1536,10 @@ function resetNativeSubtitlePip() {
 async function startPipStream() {
   if (pipStreamStarted) {
     if (!isAppleWebKitPip && pipVideoEl.paused && pipVideoEl.srcObject) {
-      pipVideoEl.play().catch(() => {});
+      const playPromise = pipVideoEl.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {});
+      }
     }
     return;
   }
@@ -1475,7 +1557,10 @@ async function startPipStream() {
   lastDrawnHistoryVersion = captionHistoryVersion;
   const stream = canvas.captureStream(15);
   pipVideoEl.srcObject = stream;
-  pipVideoEl.play().catch(() => {});
+  const playPromise = pipVideoEl.play();
+  if (playPromise && typeof playPromise.catch === 'function') {
+    playPromise.catch(() => {});
+  }
   pipStreamStarted = true;
 
   // 백그라운드(PIP 전환 등) 상태에서도 계속 그려지도록 setInterval 사용
@@ -2076,7 +2161,7 @@ async function startAzureRecognition() {
   enterCaptionView('인식 중...');
 }
 
-async function startRecognition({ autoPip = false } = {}) {
+async function startRecognition({ autoPip = false, earlyDisplayPip = null } = {}) {
   if (recognizer) {
     try { recognizer.close(); } catch (e) {}
     recognizer = null;
@@ -2100,9 +2185,19 @@ async function startRecognition({ autoPip = false } = {}) {
       return autoPipPromise;
     }
 
-    // 화면/탭 공유 모드는 getDisplayMedia 직후(웹소켓 연결 등 다음 await 전) 자동 PiP 시도
+    // 화면/탭 공유 모드: 클릭 직후 연 영상 PiP가 성공했으면 유지하고,
+    // 실패(또는 미지원)했을 때만 getDisplayMedia 직후 Document PiP → 오버레이로 폴백한다
     if (autoPip && currentAudioSource === 'display' && !isAppleWebKitPip && canAttemptNonIosPip()) {
-      autoPipPromise = openPip({ silent: true });
+      if (earlyDisplayPip && earlyDisplayPip.status === 'opened') {
+        autoPipPromise = earlyDisplayPip.promise;
+      } else if (earlyDisplayPip && earlyDisplayPip.status === 'pending') {
+        autoPipPromise = earlyDisplayPip.promise.then((opened) => {
+          if (opened || isManualStop || isNonIosPipOpen()) return opened || isNonIosPipOpen();
+          return openPip({ silent: true });
+        });
+      } else if (!isNonIosPipOpen()) {
+        autoPipPromise = openPip({ silent: true });
+      }
     }
 
     if (currentEngine === 'local') {
@@ -2207,9 +2302,15 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   setStatus(audioSource === 'display' ? '공유할 화면/탭을 선택해주세요...' : '마이크 권한을 요청하는 중...');
 
   // 마이크 모드는 getUserMedia에 사용자 활성화가 필요 없으므로 첫 await 전에 즉시 자동 PiP 시도
+  // 화면/탭 공유 모드는 getDisplayMedia와 같은 활성화 안에서 영상 PiP를 먼저 열어 활성화 만료를 피한다
   let autoPipPromise = null;
-  if (!isAppleWebKitPip && autoPip && audioSource === 'mic' && canAttemptNonIosPip()) {
-    autoPipPromise = openPip({ silent: true });
+  let earlyDisplayPip = null;
+  if (!isAppleWebKitPip && autoPip) {
+    if (audioSource === 'mic' && canAttemptNonIosPip()) {
+      autoPipPromise = openPip({ silent: true });
+    } else if (audioSource === 'display') {
+      earlyDisplayPip = startEarlyVideoPip();
+    }
   }
 
   // iOS Safari 자동재생 정책을 통과하도록 사용자 제스처 콜스택 안에서 PIP 배경 영상을 선행 시작
@@ -2218,7 +2319,8 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   }
 
   const displayAutoPipPromise = await startRecognition({
-    autoPip: !isAppleWebKitPip && autoPip && audioSource === 'display'
+    autoPip: !isAppleWebKitPip && autoPip && audioSource === 'display',
+    earlyDisplayPip
   });
   if (!autoPipPromise && displayAutoPipPromise) {
     autoPipPromise = displayAutoPipPromise;
@@ -2227,6 +2329,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   // 성공 시에는 setup 화면이 숨겨지므로 그대로 두고, 실패했을 때만 버튼과 선행 PiP를 복구한다
   if (document.getElementById('setup').style.display !== 'none') {
     isManualStop = true;
+    earlyVideoPipSeq++;
     hidePipOverlay();
     stopMicSilenceMonitor();
     if (isAppleWebKitPip) {
@@ -2234,6 +2337,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
     } else {
       closeNonIosPip();
     }
+    setPipBtnLabel(false);
     startBtn.disabled = false;
     startBtn.textContent = '시작';
     return;
@@ -2411,6 +2515,7 @@ document.getElementById('pipBtn').addEventListener('click', async () => {
 
 document.getElementById('stopBtn').addEventListener('click', () => {
   isManualStop = true;
+  earlyVideoPipSeq++;
   awaitingNetwork = false;
   clearTimeout(reconnectTimer);
   reconnectTimer = null;
