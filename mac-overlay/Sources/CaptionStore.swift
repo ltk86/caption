@@ -20,6 +20,7 @@ struct CaptionEntry: Equatable {
 
 final class CaptionStore {
     static let maxHistoryCount = 50
+    static let maxDisplayCount = 2
 
     private(set) var history: [CaptionEntry] = []
     private(set) var interim: CaptionEntry?
@@ -30,9 +31,12 @@ final class CaptionStore {
 
     var displayEntries: [CaptionEntry] {
         if let interim = interim {
-            return history + [interim]
+            if let previous = history.last {
+                return [previous, interim]
+            }
+            return [interim]
         }
-        return history
+        return Array(history.suffix(Self.maxDisplayCount))
     }
 
     var effectiveStatus: StatusMessage? {

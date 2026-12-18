@@ -75,6 +75,8 @@ final class OverlayPanel: NSPanel {
 }
 
 final class OverlayContentView: NSView {
+    private static let maxVisibleEntries = 2
+
     private struct ResizeEdge: OptionSet {
         let rawValue: Int
         static let left = ResizeEdge(rawValue: 1 << 0)
@@ -261,10 +263,11 @@ final class OverlayContentView: NSView {
         }
 
         let horizontalPadding: CGFloat = 18.0
-        let bottomPadding: CGFloat = 12.0
+        let verticalPadding: CGFloat = 12.0
         let contentWidth = max(40.0, bounds.width - horizontalPadding * 2.0)
+        let visibleEntries = Array(entries.suffix(Self.maxVisibleEntries))
 
-        if entries.isEmpty {
+        if visibleEntries.isEmpty {
             if let status = statusMessage {
                 let attributed = makeStatusAttributedString(status, fontSize: 15.0, alphaMultiplier: 1.0)
                 let rect = attributed.boundingRect(
@@ -281,7 +284,7 @@ final class OverlayContentView: NSView {
             return
         }
 
-        var captionTop: CGFloat = 10.0
+        var captionTop: CGFloat = verticalPadding
         if let status = statusMessage {
             let alphaMult: CGFloat = (status.level == .warn || status.level == .error) ? 1.0 : 0.78
             let attributed = makeStatusAttributedString(status, fontSize: 12.0, alphaMultiplier: alphaMult)
@@ -297,36 +300,49 @@ final class OverlayContentView: NSView {
             captionTop = 8.0 + statusHeight + 6.0
         }
 
-        let clipHeight = max(0.0, bounds.height - captionTop - bottomPadding)
+        let clipHeight = max(0.0, bounds.height - captionTop - verticalPadding)
         guard clipHeight > 4.0 else { return }
-        let clipRect = NSRect(x: horizontalPadding, y: captionTop, width: contentWidth, height: clipHeight)
+        let captionArea = NSRect(x: horizontalPadding, y: captionTop, width: contentWidth, height: clipHeight)
 
-        NSGraphicsContext.saveGraphicsState()
-        NSBezierPath.clip(clipRect)
-
-        var cursorY = clipRect.maxY
         let entrySpacing: CGFloat = 8.0
-
-        for index in stride(from: entries.count - 1, through: 0, by: -1) {
-            let entry = entries[index]
-            let isNewest = (index == entries.count - 1)
+        let measuredEntries: [(attributed: NSAttributedString, height: CGFloat)] = visibleEntries.enumerated().map { index, entry in
+            let isNewest = (index == visibleEntries.count - 1)
             let attributed = makeCaptionAttributedString(entry, isNewest: isNewest)
             let measured = attributed.boundingRect(
-                with: NSSize(width: clipRect.width, height: .greatestFiniteMagnitude),
+                with: NSSize(width: captionArea.width, height: .greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading]
             )
-            let entryHeight = ceil(measured.height)
-            let entryTop = cursorY - entryHeight
+            return (attributed: attributed, height: ceil(measured.height))
+        }
 
-            attributed.draw(
-                with: NSRect(x: clipRect.minX, y: entryTop, width: clipRect.width, height: entryHeight + 2.0),
-                options: [.usesLineFragmentOrigin, .usesFontLeading]
+        let totalSpacing = entrySpacing * CGFloat(max(0, measuredEntries.count - 1))
+        let totalHeight = measuredEntries.reduce(CGFloat(0.0)) { $0 + $1.height } + totalSpacing
+
+        let groupTop: CGFloat
+        if totalHeight <= captionArea.height {
+            groupTop = captionArea.minY + (captionArea.height - totalHeight) / 2.0
+        } else {
+            groupTop = captionArea.maxY - totalHeight
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSBezierPath.clip(NSRect(x: 0.0, y: captionArea.minY, width: bounds.width, height: captionArea.height + 2.0))
+
+        var cursorY = groupTop
+        for item in measuredEntries {
+            let drawRect = NSRect(
+                x: captionArea.minX,
+                y: cursorY,
+                width: captionArea.width,
+                height: item.height + 2.0
             )
-
-            cursorY = entryTop - entrySpacing
-            if cursorY < clipRect.minY {
-                break
+            if drawRect.maxY > captionArea.minY && drawRect.minY < captionArea.maxY {
+                item.attributed.draw(
+                    with: drawRect,
+                    options: [.usesLineFragmentOrigin, .usesFontLeading]
+                )
             }
+            cursorY += item.height + entrySpacing
         }
 
         NSGraphicsContext.restoreGraphicsState()
