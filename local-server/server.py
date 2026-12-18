@@ -26,6 +26,7 @@ except ImportError:
 BASE_DIR = Path(__file__).resolve().parent.parent
 ACCESS_TOKEN_FILE = Path(__file__).resolve().parent / ".access-token"
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "mlx-community/whisper-large-v3-turbo")
+WHISPER_MODEL_JA = os.getenv("WHISPER_MODEL_JA", "mlx-community/whisper-large-v3-turbo").strip()
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL_ENV = os.getenv("OLLAMA_MODEL", "").strip()
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m").strip() or "30m"
@@ -48,7 +49,9 @@ DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
     "성적 맥락의 イク, イっちゃう, おいく는 상황에 따라 '가버려' 또는 '싸버려', "
     "イッていいよ, イッてもいいよ는 '싸도 돼', イカせて는 '싸게 해줘'로 번역하세요.\n"
     "- 일상 대사나 정중한 인사말은 문맥에 맞게 자연스럽고 정확하게 번역하세요.\n"
-    "- 반말과 존댓말은 원문의 말투와 격식을 그대로 따르세요. 거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
+    "- 반말과 존댓말은 원문과 이전 자막 맥락의 말투를 일관되게 따르세요. "
+    "이전 자막이 반말이거나 친밀한 구어체라면 음성 인식 오타로 어색한 경어(ですよ, ます, おりながら 등)가 섞여 들어와도 문맥에 맞춰 반말로 통일하세요. "
+    "거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
     "- 출력에는 오직 한글과 문장부호만 쓰세요. 영어, 한자, 일본어, 로마자, 대안 나열, 괄호 설명, 'Note:' 같은 주석을 절대 넣지 마세요."
 )
 TRANSLATION_SYSTEM_PROMPT = (
@@ -375,6 +378,7 @@ async def health(request: Request) -> Response:
     return JSONResponse({
         "status": "ok",
         "whisperModel": WHISPER_MODEL,
+        "whisperModelJa": WHISPER_MODEL_JA or WHISPER_MODEL,
         "whisperAvailable": mlx_whisper is not None,
         "ollamaConnected": connected,
         "ollamaModel": selected_model,
@@ -584,11 +588,17 @@ def enqueue_final_item(
     return dropped
 
 
+def _select_whisper_model(lang_code: str | None) -> str:
+    if lang_code == "ja" and WHISPER_MODEL_JA:
+        return WHISPER_MODEL_JA
+    return WHISPER_MODEL
+
+
 def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
     if mlx_whisper is None:
         raise RuntimeError("mlx_whisper 패키지가 설치되어 있지 않습니다.")
     kwargs: dict[str, Any] = {
-        "path_or_hf_repo": WHISPER_MODEL,
+        "path_or_hf_repo": _select_whisper_model(lang_code),
         "condition_on_previous_text": False,
         "verbose": False,
     }
@@ -760,8 +770,8 @@ async def translate_to_korean(
 
     context_block = ""
     if context_lines:
-        joined = "\n".join(f"- {line}" for line in context_lines[-2:])
-        context_block = f"이전 자막 맥락(참고용, 번역 결과에 포함하지 말 것):\n{joined}\n\n"
+        joined = "\n".join(f"- {line}" for line in context_lines[-3:])
+        context_block = f"이전 자막 맥락(참고용, 말투 일관성 유지에 활용하고 번역 결과에 포함하지 말 것):\n{joined}\n\n"
 
     system_prompt = (
         os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
@@ -1047,9 +1057,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 "message": warn_msg,
             })
 
-        if is_final:
-            context_history.append(raw_text)
-            if len(context_history) > 2:
+        if is_final and not warn_msg and translated:
+            context_history.append(f"{raw_text} (한국어: {translated})")
+            if len(context_history) > 3:
                 context_history.pop(0)
 
         await emit_payload({
