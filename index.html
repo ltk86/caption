@@ -364,6 +364,8 @@ const PIP_VIDEO_RESUME_MAX_BURST = 5;
 // PIP 글자 크기 및 창 상태 (Document PiP / Video PiP 공용)
 const PIP_FONT_SIZES = [16, 20, 24, 28, 32, 40];
 const DEFAULT_PIP_FONT_SIZE = 24;
+const DOC_PIP_DEFAULT_WIDTH = 560;
+const PIP_PLACEHOLDER_TEXT = '연결 중...';
 const DEFAULT_PIP_CANVAS_WIDTH = 800;
 const DEFAULT_PIP_CANVAS_HEIGHT = 320;
 const MAX_PIP_CANVAS_WIDTH = 1920;
@@ -373,6 +375,8 @@ let docPipWindow = null;
 let docPipWrapEl = null;
 let docPipPrevEl = null;
 let docPipCurEl = null;
+let docPipDecBtn = null;
+let docPipIncBtn = null;
 let activeVideoPipWindow = null;
 let videoPipResizeTimer = null;
 
@@ -498,8 +502,21 @@ function syncPipFontUI() {
   if (labelEl) labelEl.textContent = `${pipFontSize}px`;
   const decBtn = document.getElementById('pipFontDecBtn');
   const incBtn = document.getElementById('pipFontIncBtn');
-  if (decBtn) decBtn.disabled = pipFontSize <= PIP_FONT_SIZES[0];
-  if (incBtn) incBtn.disabled = pipFontSize >= PIP_FONT_SIZES[PIP_FONT_SIZES.length - 1];
+  const atMin = pipFontSize <= PIP_FONT_SIZES[0];
+  const atMax = pipFontSize >= PIP_FONT_SIZES[PIP_FONT_SIZES.length - 1];
+  if (decBtn) decBtn.disabled = atMin;
+  if (incBtn) incBtn.disabled = atMax;
+  if (docPipDecBtn) docPipDecBtn.disabled = atMin;
+  if (docPipIncBtn) docPipIncBtn.disabled = atMax;
+}
+
+function getDocumentPipWindowSize(fontSize = pipFontSize) {
+  const size = normalizePipFontSize(fontSize);
+  const height = Math.ceil(size * 1.25 * 2 + size * 0.7 * 1.25 + size * 0.3 + 24);
+  return {
+    width: DOC_PIP_DEFAULT_WIDTH,
+    height
+  };
 }
 
 function isDocumentPipOpen() {
@@ -513,10 +530,19 @@ function applyDocumentPipFontSize() {
 
 function updateDocumentPipContent(mainText, prevText) {
   if (!isDocumentPipOpen() || !docPipCurEl || !docPipPrevEl) return;
+  const main = mainText || '';
   const prev = prevText || '';
+  if (!main && !prev) {
+    docPipPrevEl.textContent = '';
+    docPipPrevEl.style.display = 'none';
+    docPipCurEl.textContent = PIP_PLACEHOLDER_TEXT;
+    docPipCurEl.classList.add('is-placeholder');
+    return;
+  }
+  docPipCurEl.classList.remove('is-placeholder');
   docPipPrevEl.textContent = prev;
   docPipPrevEl.style.display = prev ? 'block' : 'none';
-  docPipCurEl.textContent = mainText || '';
+  docPipCurEl.textContent = main;
 }
 
 function cleanupDocumentPip(targetWin) {
@@ -525,8 +551,37 @@ function cleanupDocumentPip(targetWin) {
   docPipWrapEl = null;
   docPipPrevEl = null;
   docPipCurEl = null;
+  docPipDecBtn = null;
+  docPipIncBtn = null;
   if (!document.pictureInPictureElement) {
     setPipBtnLabel(false);
+  }
+}
+
+function closeNonIosPip() {
+  if (isAppleWebKitPip) return;
+  if (isDocumentPipOpen()) {
+    try { docPipWindow.close(); } catch (e) {}
+    cleanupDocumentPip();
+  } else if (hasDocumentPipSupport() && window.documentPictureInPicture.window && !window.documentPictureInPicture.window.closed) {
+    try { window.documentPictureInPicture.window.close(); } catch (e) {}
+    cleanupDocumentPip();
+  }
+  if (document.pictureInPictureElement) {
+    document.exitPictureInPicture().catch(() => {});
+  }
+  detachVideoPipWindow();
+  if (pipStreamStarted && document.getElementById('setup').style.display !== 'none') {
+    resetPipCanvasSize();
+    if (pipVideoEl.srcObject) {
+      pipVideoEl.srcObject.getTracks().forEach(t => t.stop());
+      pipVideoEl.srcObject = null;
+    }
+    pipStreamStarted = false;
+    if (pipDrawInterval) {
+      clearInterval(pipDrawInterval);
+      pipDrawInterval = null;
+    }
   }
 }
 
@@ -540,11 +595,17 @@ function setupDocumentPipWindow(pipWin) {
   const styleEl = pipDoc.createElement('style');
   styleEl.textContent = [
     '* { box-sizing: border-box; }',
-    'html, body { margin: 0; width: 100%; height: 100%; background: #0b0b0f; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; overflow: hidden; }',
-    'body { display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 16px 20px; }',
+    'html, body { margin: 0; width: 100%; height: 100%; background: #000000; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; overflow: hidden; }',
+    'body { position: relative; display: flex; flex-direction: column; justify-content: center; align-items: center; padding: 12px 16px; }',
     '.pip-caption { width: 100%; text-align: center; word-break: keep-all; overflow-wrap: break-word; }',
-    '.pip-prev { color: rgba(255, 255, 255, 0.55); font-size: 0.7em; line-height: 1.25; font-weight: 400; margin-bottom: 0.3em; display: none; }',
-    '.pip-cur { color: #ffffff; font-size: 1em; line-height: 1.25; font-weight: 700; min-height: 1.25em; }'
+    '.pip-prev { color: rgba(255, 255, 255, 0.55); font-size: 0.7em; line-height: 1.25; font-weight: 400; margin-bottom: 0.3em; display: none; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
+    '.pip-cur { color: #ffffff; font-size: 1em; line-height: 1.25; font-weight: 700; min-height: 1.25em; paint-order: stroke fill; -webkit-text-stroke: 0.12em #000000; }',
+    '.pip-cur.is-placeholder { color: rgba(255, 255, 255, 0.45); font-size: 0.75em; font-weight: 400; }',
+    '.pip-controls { position: fixed; top: 6px; right: 8px; z-index: 10; display: inline-flex; align-items: center; gap: 4px; padding: 3px 5px; border-radius: 10px; background: rgba(18, 18, 22, 0.8); border: 1px solid rgba(255, 255, 255, 0.16); opacity: 0; pointer-events: none; transition: opacity 0.18s ease; }',
+    'body:hover .pip-controls, body.controls-visible .pip-controls, .pip-controls:focus-within { opacity: 1; pointer-events: auto; }',
+    '.pip-ctrl-btn { appearance: none; border: none; border-radius: 6px; background: rgba(255, 255, 255, 0.12); color: #ffffff; font-size: 11px; line-height: 1; padding: 4px 7px; cursor: pointer; font-family: inherit; }',
+    '.pip-ctrl-btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.24); }',
+    '.pip-ctrl-btn:disabled { opacity: 0.35; cursor: default; }'
   ].join('\n');
   pipDoc.head.appendChild(styleEl);
 
@@ -562,10 +623,57 @@ function setupDocumentPipWindow(pipWin) {
   wrapEl.appendChild(curEl);
   pipDoc.body.appendChild(wrapEl);
 
+  const controlsEl = pipDoc.createElement('div');
+  controlsEl.className = 'pip-controls';
+
+  const decBtn = pipDoc.createElement('button');
+  decBtn.type = 'button';
+  decBtn.className = 'pip-ctrl-btn';
+  decBtn.textContent = '가-';
+  decBtn.setAttribute('aria-label', 'PIP 글자 작게');
+  decBtn.addEventListener('click', () => {
+    stepPipFontSize(-1);
+  });
+
+  const incBtn = pipDoc.createElement('button');
+  incBtn.type = 'button';
+  incBtn.className = 'pip-ctrl-btn';
+  incBtn.textContent = '가+';
+  incBtn.setAttribute('aria-label', 'PIP 글자 크게');
+  incBtn.addEventListener('click', () => {
+    stepPipFontSize(1);
+  });
+
+  const closeBtn = pipDoc.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.className = 'pip-ctrl-btn';
+  closeBtn.textContent = '닫기';
+  closeBtn.setAttribute('aria-label', 'PIP 창 닫기');
+  closeBtn.addEventListener('click', () => {
+    try { pipWin.close(); } catch (e) {}
+    cleanupDocumentPip(pipWin);
+  });
+
+  controlsEl.appendChild(decBtn);
+  controlsEl.appendChild(incBtn);
+  controlsEl.appendChild(closeBtn);
+  pipDoc.body.appendChild(controlsEl);
+
+  const showControls = () => pipDoc.body.classList.add('controls-visible');
+  const hideControls = () => pipDoc.body.classList.remove('controls-visible');
+  pipDoc.documentElement.addEventListener('mouseenter', showControls);
+  pipDoc.documentElement.addEventListener('mouseleave', hideControls);
+  pipDoc.body.addEventListener('mouseenter', showControls);
+  pipDoc.body.addEventListener('mouseleave', hideControls);
+  pipWin.addEventListener('blur', hideControls);
+
   docPipWrapEl = wrapEl;
   docPipPrevEl = prevEl;
   docPipCurEl = curEl;
+  docPipDecBtn = decBtn;
+  docPipIncBtn = incBtn;
 
+  syncPipFontUI();
   updateDocumentPipContent(lastCaptionText, lastPrevText);
   setPipBtnLabel(true);
   hidePipOverlay();
@@ -617,9 +725,10 @@ async function openPip({ silent = false } = {}) {
   try {
     if (hasDocumentPipSupport()) {
       try {
+        const { width, height } = getDocumentPipWindowSize(pipFontSize);
         const pipWin = await window.documentPictureInPicture.requestWindow({
-          width: 480,
-          height: 150
+          width,
+          height
         });
         if (isManualStop) {
           try { pipWin.close(); } catch (e) {}
@@ -632,6 +741,8 @@ async function openPip({ silent = false } = {}) {
       }
     }
 
+    if (isManualStop) return false;
+
     try {
       if (!document.pictureInPictureEnabled || typeof pipVideoEl.requestPictureInPicture !== 'function') {
         if (!silent) {
@@ -640,15 +751,22 @@ async function openPip({ silent = false } = {}) {
         return false;
       }
 
+      if (!pipStreamStarted) {
+        startPipStream();
+      }
+
       if (pipVideoEl.readyState < 2) {
         await pipVideoEl.play().catch(() => {});
       }
 
+      if (isManualStop) {
+        closeNonIosPip();
+        return false;
+      }
+
       const pipWindow = await pipVideoEl.requestPictureInPicture();
       if (isManualStop) {
-        if (document.pictureInPictureElement) {
-          document.exitPictureInPicture().catch(() => {});
-        }
+        closeNonIosPip();
         return false;
       }
       if (pipWindow) {
@@ -667,7 +785,7 @@ async function openPip({ silent = false } = {}) {
   }
 }
 
-async function tryAutoOpenPip() {
+async function tryAutoOpenPip(existingPromise = null) {
   if (isAppleWebKitPip || isManualStop) return false;
   if (document.getElementById('setup').style.display !== 'none') return false;
   if (!canAttemptNonIosPip()) return false;
@@ -676,12 +794,12 @@ async function tryAutoOpenPip() {
     return true;
   }
 
-  const opened = await openPip({ silent: true });
+  const opened = existingPromise ? await existingPromise : await openPip({ silent: true });
   if (isManualStop || document.getElementById('setup').style.display !== 'none') {
     hidePipOverlay();
     return false;
   }
-  if (!opened) {
+  if (!opened && !isNonIosPipOpen()) {
     showPipOverlay();
   }
   return opened;
@@ -772,7 +890,7 @@ function drawCaptionToCanvas(mainText, prevText) {
   const w = canvas.width, h = canvas.height;
 
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = '#0b0b0f';
+  ctx.fillStyle = '#000000';
   ctx.fillRect(0, 0, w, h);
 
   ctx.textAlign = 'center';
@@ -788,6 +906,24 @@ function drawCaptionToCanvas(mainText, prevText) {
   const padY = Math.round(12 * scale);
   const maxWidth = Math.max(40, w - padX * 2);
   const availHeight = Math.max(mainLineHeight, h - padY * 2);
+
+  if (!mainText && !prevText) {
+    const placeholderFontSize = Math.max(8, Math.round(mainFontSize * 0.75));
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, w, h);
+    ctx.clip();
+    ctx.lineJoin = 'round';
+    ctx.miterLimit = 2;
+    ctx.strokeStyle = '#000000';
+    ctx.lineWidth = Math.max(1, placeholderFontSize * 0.15);
+    ctx.fillStyle = 'rgba(255,255,255,0.45)';
+    ctx.font = `${placeholderFontSize}px -apple-system, sans-serif`;
+    ctx.strokeText(PIP_PLACEHOLDER_TEXT, w / 2, h / 2);
+    ctx.fillText(PIP_PLACEHOLDER_TEXT, w / 2, h / 2);
+    ctx.restore();
+    return;
+  }
 
   // 공간이 허락하는 범위에서 최대 현재 2줄 + 이전 1줄을 배치하고 넘치면 줄인다
   const maxMainLines = Math.max(1, Math.min(2, Math.floor(availHeight / mainLineHeight)));
@@ -809,11 +945,16 @@ function drawCaptionToCanvas(mainText, prevText) {
   ctx.beginPath();
   ctx.rect(0, 0, w, h);
   ctx.clip();
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 2;
+  ctx.strokeStyle = '#000000';
 
   ctx.fillStyle = 'rgba(255,255,255,0.55)';
   ctx.font = `${prevFontSize}px -apple-system, sans-serif`;
+  ctx.lineWidth = Math.max(1, prevFontSize * 0.15);
   prevLines.forEach((l) => {
     y += prevLineHeight / 2;
+    ctx.strokeText(l, w / 2, y);
     ctx.fillText(l, w / 2, y);
     y += prevLineHeight / 2;
   });
@@ -822,8 +963,10 @@ function drawCaptionToCanvas(mainText, prevText) {
 
   ctx.fillStyle = '#ffffff';
   ctx.font = `bold ${mainFontSize}px -apple-system, sans-serif`;
+  ctx.lineWidth = Math.max(1, mainFontSize * 0.15);
   mainLines.forEach((l) => {
     y += mainLineHeight / 2;
+    ctx.strokeText(l, w / 2, y);
     ctx.fillText(l, w / 2, y);
     y += mainLineHeight / 2;
   });
@@ -1015,9 +1158,9 @@ async function startPipStream() {
   }
 
   const canvas = document.getElementById('capCanvas');
-  drawCaptionToCanvas('', ''); // 초기 프레임
-  lastDrawnText = '';
-  lastDrawnPrevText = '';
+  drawCaptionToCanvas(lastCaptionText, lastPrevText); // 초기 프레임
+  lastDrawnText = lastCaptionText;
+  lastDrawnPrevText = lastPrevText;
   const stream = canvas.captureStream(15);
   pipVideoEl.srcObject = stream;
   pipVideoEl.play().catch(() => {});
@@ -1610,7 +1753,7 @@ async function startAzureRecognition() {
   enterCaptionView('인식 중...');
 }
 
-async function startRecognition() {
+async function startRecognition({ autoPip = false } = {}) {
   if (recognizer) {
     try { recognizer.close(); } catch (e) {}
     recognizer = null;
@@ -1621,6 +1764,7 @@ async function startRecognition() {
     stopMicStream();
   }
   awaitingNetwork = false;
+  let autoPipPromise = null;
 
   try {
     rawStream = await acquireAudioStream();
@@ -1629,7 +1773,12 @@ async function startRecognition() {
     // 여기서 바로 정리하고 끝낸다 - 그대로 진행하면 중지 이후에 세션이 되살아난다.
     if (isManualStop) {
       stopMicStream();
-      return;
+      return autoPipPromise;
+    }
+
+    // 화면/탭 공유 모드는 getDisplayMedia 직후(웹소켓 연결 등 다음 await 전) 자동 PiP 시도
+    if (autoPip && currentAudioSource === 'display' && !isAppleWebKitPip && canAttemptNonIosPip()) {
+      autoPipPromise = openPip({ silent: true });
     }
 
     if (currentEngine === 'local') {
@@ -1647,6 +1796,7 @@ async function startRecognition() {
     const msg = (err && err.message) ? err.message : String(err);
     setStatus('시작 실패: ' + msg, 'error');
   }
+  return autoPipPromise;
 }
 
 document.getElementById('startBtn').addEventListener('click', async () => {
@@ -1714,29 +1864,47 @@ document.getElementById('startBtn').addEventListener('click', async () => {
   lastWasFinal = false;
   finalText = '';
   prevDisplayText = '';
+  lastCaptionText = '';
+  lastPrevText = '';
 
   startBtn.disabled = true;
   startBtn.textContent = '시작 중...';
   setStatus(audioSource === 'display' ? '공유할 화면/탭을 선택해주세요...' : '마이크 권한을 요청하는 중...');
+
+  // 마이크 모드는 getUserMedia에 사용자 활성화가 필요 없으므로 첫 await 전에 즉시 자동 PiP 시도
+  let autoPipPromise = null;
+  if (!isAppleWebKitPip && autoPip && audioSource === 'mic' && canAttemptNonIosPip()) {
+    autoPipPromise = openPip({ silent: true });
+  }
 
   // iOS Safari 자동재생 정책을 통과하도록 사용자 제스처 콜스택 안에서 PIP 배경 영상을 선행 시작
   if (isAppleWebKitPip) {
     prepareNativeSubtitlePip();
   }
 
-  await startRecognition();
+  const displayAutoPipPromise = await startRecognition({
+    autoPip: !isAppleWebKitPip && autoPip && audioSource === 'display'
+  });
+  if (!autoPipPromise && displayAutoPipPromise) {
+    autoPipPromise = displayAutoPipPromise;
+  }
 
-  // 성공 시에는 setup 화면이 숨겨지므로 그대로 두고, 실패했을 때만 버튼을 복구한다
+  // 성공 시에는 setup 화면이 숨겨지므로 그대로 두고, 실패했을 때만 버튼과 선행 PiP를 복구한다
   if (document.getElementById('setup').style.display !== 'none') {
     isManualStop = true;
-    if (isAppleWebKitPip) resetNativeSubtitlePip();
+    hidePipOverlay();
+    if (isAppleWebKitPip) {
+      resetNativeSubtitlePip();
+    } else {
+      closeNonIosPip();
+    }
     startBtn.disabled = false;
     startBtn.textContent = '시작';
     return;
   }
 
   if (!isAppleWebKitPip && autoPip && !isManualStop) {
-    await tryAutoOpenPip();
+    await tryAutoOpenPip(autoPipPromise);
   }
 });
 
