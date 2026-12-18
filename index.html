@@ -333,8 +333,8 @@ function isMicSilenceWarningDisplayed() {
 function showMicSilenceWarning() {
   if (isManualStop || currentAudioSource !== 'mic') return;
   if (micSilenceWarningShown) return;
-  // 재연결·인증 실패 등 다른 경고/오류가 표시 중이면 덮어쓰지 않는다
-  if (currentStatusType === 'warn' || currentStatusType === 'error') return;
+  // 오류·재연결 대기·오프라인 대기 등 진행 중인 문제가 표시 중이면 덮어쓰지 않는다
+  if (currentStatusType === 'error' || reconnectTimer !== null || awaitingNetwork) return;
   micSilenceRestoreStatusMsg = currentStatusMsg || getDefaultActiveStatusMessage();
   micSilenceRestoreStatusType = currentStatusType || 'ok';
   micSilenceWarningShown = true;
@@ -343,10 +343,12 @@ function showMicSilenceWarning() {
 
 function clearMicSilenceWarningIfActive() {
   if (isManualStop || !isMicSilenceWarningDisplayed()) return;
-  setStatus(
-    micSilenceRestoreStatusMsg || getDefaultActiveStatusMessage(),
-    micSilenceRestoreStatusType || 'ok'
-  );
+  const restoreMsg = micSilenceRestoreStatusMsg || getDefaultActiveStatusMessage();
+  const restoreType = micSilenceRestoreStatusType || 'ok';
+  micSilenceWarningShown = false;
+  micSilenceRestoreStatusMsg = '';
+  micSilenceRestoreStatusType = '';
+  setStatus(restoreMsg, restoreType);
 }
 
 function stopMicSilenceMonitor(options = {}) {
