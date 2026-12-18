@@ -36,17 +36,16 @@ OLLAMA_AUTO_RESTART = os.getenv("OLLAMA_AUTO_RESTART", "1").strip().lower() not 
 OLLAMA_RESTART_COOLDOWN_SEC = float(os.getenv("OLLAMA_RESTART_COOLDOWN_SEC", "15.0"))
 DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
     "당신은 개인용 실시간 영상 자막 번역가입니다. "
-    "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막 한 줄로만 번역하세요.\n"
+    "입력된 외국어 대사를 자연스럽고 간결한 한국어 구어체 자막 한 문장으로만 번역하세요.\n"
     "- 원문의 뜻, 어조, 표현 수위를 그대로 살려 직설적으로 번역하세요.\n"
-    "- 욕설, 비속어, 성적·노골적 표현을 절대 순화·완곡화·생략·검열하지 말고, "
-    "실제 한국어 구어에서 쓰는 거칠고 직설적인 속어로 옮기세요.\n"
-    "  예: jerk off -> 딸 치다, fuck -> 떡치다/박다/씨발, "
-    "성적 맥락의 イク/イっちゃう -> 가버려/갈 것 같아, イッていいよ/イッてもいいよ -> 싸도 돼/가도 돼, イカせて -> 싸게 해줘.\n"
-    "- 일상 대사나 정중한 인사말은 문맥에 맞게 정상적이고 자연스럽게 번역하세요.\n"
-    "- 반말과 존댓말은 원문의 말투와 격식을 그대로 따르세요. "
-    "거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
-    "- 반드시 한국어(한글)로만 출력하세요. 일본어(가나/한자), 중국어, 영어 단어·설명을 절대 섞지 마세요.\n"
-    "- '(또는 ...)', '/', '->', 괄호 주석, 따옴표, 마크다운 기호 없이 최종 번역문 한 문장만 출력하세요."
+    "- 욕설, 비속어, 성적·노골적 표현을 절대 순화·완곡화·생략하지 말고, 실제 한국어 구어 속어로 그대로 옮기세요.\n"
+    "- 성적·신체 속어는 점잖은 말('거시기', '그곳', '자위', '성관계' 등)로 돌리지 말고 거친 구어 표현을 쓰세요. "
+    "예시: ちんちん, ちんぽ, dick은 '자지', まんこ, pussy는 '보지', しごく, jerk off는 '딸 치다', "
+    "fuck은 '떡치다' 또는 '씨발', 성적 맥락의 イク, イっちゃう, おいく는 '가버려' 또는 '갈 것 같아', "
+    "イッていいよ, イッてもいいよ는 '싸도 돼', イカせて는 '싸게 해줘'로 번역하세요.\n"
+    "- 일상 대사나 정중한 인사말은 문맥에 맞게 자연스럽고 정확하게 번역하세요.\n"
+    "- 반말과 존댓말은 원문의 말투와 격식을 그대로 따르세요. 거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
+    "- 출력에는 오직 한글과 문장부호만 쓰세요. 영어, 한자, 일본어, 로마자, 대안 나열, 괄호 설명, 'Note:' 같은 주석을 절대 넣지 마세요."
 )
 TRANSLATION_SYSTEM_PROMPT = (
     os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
@@ -89,6 +88,10 @@ HALLUCINATION_PATTERNS = (
     "구독과 좋아요",
     "mbc 뉴스",
     "ご視聴ありがとうございました",
+    "ご視聴ありがとう",
+    "チャンネル登録",
+    "高評価",
+    "最後まで見て",
 )
 
 # 문장 전체가 일치할 때만 걸러내는 짧은 단독 환각 문구
@@ -138,6 +141,20 @@ EXACT_HALLUCINATION_PHRASES = frozenset({
     "ありがとうございます",
     "ありがとうございました",
     "お疲れ様でした",
+    "おやすみ",
+    "おやすみなさい",
+    "ごちそうさまでした",
+    "またね",
+    "バイバイ",
+    "じゃあね",
+    "よろしくお願いします",
+    "よろしくお願いいたします",
+    "ではまた",
+    "さようなら",
+    "잘 자",
+    "잘 자요",
+    "잘자",
+    "잘자요",
 })
 
 app = FastAPI(title="Local Mac Caption Server")
@@ -154,6 +171,7 @@ http_client: httpx.AsyncClient | None = None
 viewer_sockets: set[WebSocket] = set()
 ollama_restart_lock = asyncio.Lock()
 _last_ollama_restart_ts: float = 0.0
+recent_captions: deque[dict[str, Any]] = deque(maxlen=100)
 
 
 async def broadcast_to_viewers(payload: dict[str, Any]) -> None:
@@ -282,10 +300,13 @@ def verify_token(candidate: str) -> bool:
     return bool(candidate) and hmac.compare_digest(candidate, expected)
 
 
+def _extract_request_token(request: Request) -> str:
+    return request.headers.get("X-Caption-Token", "").strip() or request.query_params.get("token", "").strip()
+
+
 @app.get("/health", response_model=None)
 async def health(request: Request) -> Response:
-    token = request.headers.get("X-Caption-Token", "").strip() or request.query_params.get("token", "").strip()
-    if not verify_token(token):
+    if not verify_token(_extract_request_token(request)):
         return JSONResponse({"error": "unauthorized"}, status_code=401)
     connected, selected_model, models = await detect_ollama_model()
     return JSONResponse({
@@ -296,6 +317,14 @@ async def health(request: Request) -> Response:
         "ollamaModel": selected_model,
         "ollamaModels": models,
     })
+
+
+@app.get("/debug/recent", response_model=None)
+async def debug_recent(request: Request, limit: int = 30) -> Response:
+    if not verify_token(_extract_request_token(request)):
+        return JSONResponse({"error": "unauthorized"}, status_code=401)
+    clamped = max(1, min(limit, 100))
+    return JSONResponse({"items": list(recent_captions)[-clamped:]})
 
 
 def _normalize_whisper_lang(src_lang: str) -> str | None:
@@ -507,12 +536,16 @@ def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
 
 
 _TRANSLATION_SPLIT_RE = re.compile(
-    r"\s*\(\s*(?:또는|직역|의역|속어|문맥|context)|\s*->|\s*→|\s+or\s+|\s+/\s+",
+    r"\s*\(\s*(?:또는|직역|의역|속어|문맥|참고|note\b|literal|meaning|context)|"
+    r"\s*(?:note|참고)\s*[:：]|\s*->|\s*→|\s+or\s+|(?<!\d)/(?!\d)",
     re.IGNORECASE,
 )
 _TRANSLATION_PREFIX_RE = re.compile(r"^(?:번역|자막)\s*[:：]\s*")
 _TRANSLATION_EMPHASIS_RE = re.compile(r"\*\*|__|[*`]")
 _TRANSLATION_QUOTE_CHARS = " \t\r\n\"'“”‘’"
+_CJK_OR_KANA_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_KO_THEN_LATIN_RE = re.compile(r"[가-힣][a-zA-Z]+")
+_LATIN_WORD_RE = re.compile(r"[a-zA-Z]{2,}")
 
 
 def _clean_translation(text: str) -> str:
@@ -531,6 +564,23 @@ def _clean_translation(text: str) -> str:
     if cleaned:
         return cleaned
     return _TRANSLATION_EMPHASIS_RE.sub("", first_line).strip(_TRANSLATION_QUOTE_CHARS)
+
+
+def _has_foreign_leak(translated: str, src_lang: str, original: str = "") -> bool:
+    if not translated:
+        return False
+    if _CJK_OR_KANA_RE.search(translated):
+        return True
+    if _KO_THEN_LATIN_RE.search(translated):
+        return True
+    lang_code = _normalize_whisper_lang(src_lang)
+    latin_words = _LATIN_WORD_RE.findall(translated)
+    if not latin_words:
+        return False
+    if lang_code != "en":
+        return True
+    orig_words = {w.lower() for w in _LATIN_WORD_RE.findall(original)}
+    return any(w.lower() not in orig_words for w in latin_words)
 
 
 def _is_local_ollama_url(url: str) -> bool:
@@ -671,10 +721,42 @@ async def translate_to_korean(
         ],
     }
 
+    async def _finish_translation(resp: httpx.Response, allow_leak_retry: bool) -> str:
+        data = resp.json()
+        raw_content = (data.get("message") or {}).get("content") or ""
+        translated = _clean_translation(raw_content)
+        if allow_leak_retry and _has_foreign_leak(translated, src_lang, text):
+            leak_payload = {
+                **payload,
+                "options": {**payload["options"], "temperature": 0.3},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                    {"role": "assistant", "content": raw_content},
+                    {
+                        "role": "user",
+                        "content": (
+                            "방금 출력에 한국어 외 문자(영어, 한자, 일본어)나 설명·대안이 섞였습니다. "
+                            "오직 순수 한글과 기본 문장부호만 사용해 최종 자막 한 문장만 다시 출력하세요."
+                        ),
+                    },
+                ],
+            }
+            try:
+                retry_resp = await _post_ollama_chat(leak_payload, timeout=12.0)
+                retry_data = retry_resp.json()
+                retried = _clean_translation((retry_data.get("message") or {}).get("content") or "")
+                if retried and not _has_foreign_leak(retried, src_lang, text):
+                    return retried
+                if retried and not _CJK_OR_KANA_RE.search(retried):
+                    return retried
+            except Exception:
+                pass
+        return translated
+
     try:
         resp = await _post_ollama_chat(payload, timeout=12.0)
-        data = resp.json()
-        translated = _clean_translation((data.get("message") or {}).get("content") or "")
+        translated = await _finish_translation(resp, allow_leak_retry=True)
         if not translated:
             return text, None
         return translated, None
@@ -685,8 +767,7 @@ async def translate_to_korean(
         if should_restart and await restart_ollama_service():
             try:
                 resp = await _post_ollama_chat(payload, timeout=25.0)
-                data = resp.json()
-                translated = _clean_translation((data.get("message") or {}).get("content") or "")
+                translated = await _finish_translation(resp, allow_leak_retry=True)
                 if not translated:
                     return text, None
                 return translated, None
@@ -796,6 +877,9 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     last_interim_time = time.monotonic()
     context_history: list[str] = []
     warned_ollama = False
+    last_translated_original = ""
+    last_translated_text = ""
+    last_translated_lang = ""
 
     final_queue: deque[tuple[np.ndarray, str]] = deque()
     pending_interim: tuple[np.ndarray, str] | None = None
@@ -812,11 +896,13 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
     async def run_inference(audio_f32: np.ndarray, job_src_lang: str, is_final: bool) -> None:
         nonlocal warned_ollama, active_ollama_model, ollama_connected
+        nonlocal last_translated_original, last_translated_text, last_translated_lang
 
         if audio_f32.size < int(SAMPLE_RATE * MIN_SPEECH_SEC):
             return
 
         lang_code = _normalize_whisper_lang(job_src_lang)
+        t_whisper0 = time.monotonic()
         try:
             async with whisper_lock:
                 raw_text = await asyncio.to_thread(_transcribe_sync, audio_f32, lang_code)
@@ -827,8 +913,21 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                 "message": f"음성 인식 오류: {exc}",
             })
             return
+        whisper_ms = int((time.monotonic() - t_whisper0) * 1000)
 
         if _is_hallucination(raw_text):
+            if raw_text.strip():
+                recent_captions.append({
+                    "ts": time.strftime("%H:%M:%S"),
+                    "lang": job_src_lang,
+                    "isFinal": is_final,
+                    "filtered": True,
+                    "original": raw_text,
+                    "translated": "",
+                    "warn": None,
+                    "whisperMs": whisper_ms,
+                    "translateMs": 0,
+                })
             return
 
         if not active_ollama_model:
@@ -836,12 +935,38 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
             if not ollama_connected and await restart_ollama_service():
                 ollama_connected, active_ollama_model, _ = await detect_ollama_model(requested_ollama_model)
 
-        translated, warn_msg = await translate_to_korean(
-            raw_text,
-            job_src_lang,
-            context_history,
-            active_ollama_model,
-        )
+        t_trans0 = time.monotonic()
+        if (
+            raw_text == last_translated_original
+            and job_src_lang == last_translated_lang
+            and last_translated_text
+        ):
+            translated, warn_msg = last_translated_text, None
+            translate_ms = 0
+        else:
+            translated, warn_msg = await translate_to_korean(
+                raw_text,
+                job_src_lang,
+                context_history,
+                active_ollama_model,
+            )
+            translate_ms = int((time.monotonic() - t_trans0) * 1000)
+            if not warn_msg and translated:
+                last_translated_original = raw_text
+                last_translated_text = translated
+                last_translated_lang = job_src_lang
+
+        recent_captions.append({
+            "ts": time.strftime("%H:%M:%S"),
+            "lang": job_src_lang,
+            "isFinal": is_final,
+            "filtered": False,
+            "original": raw_text,
+            "translated": translated,
+            "warn": warn_msg,
+            "whisperMs": whisper_ms,
+            "translateMs": translate_ms,
+        })
 
         if warn_msg and not warned_ollama:
             warned_ollama = True
