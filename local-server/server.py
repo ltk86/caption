@@ -44,16 +44,31 @@ DEFAULT_TRANSLATION_SYSTEM_PROMPT = (
     "- 원문의 뜻, 어조, 표현 수위를 그대로 살려 직설적으로 번역하세요.\n"
     "- 욕설, 비속어, 성적·노골적 표현을 절대 순화·완곡화·생략하지 말고, 실제 한국어 구어 속어로 그대로 옮기세요.\n"
     "- 성적·신체 속어는 점잖거나 의학적인 말('거시기', '그곳', '자위', '성관계', '항문', '똥꼬', '유두' 등)로 돌리지 말고 거친 구어 표현을 쓰세요. "
-    "예시: ちんちん, ちんぽ, dick은 '자지', まんこ, pussy는 '보지', アナル, お尻の穴는 '뒷구멍', "
+    "예시: ちんちん, ちんぽ, dick은 '자지', まんこ, pussy는 '보지', "
+    "アナル, お尻の穴, ケツマンコ, ケツ穴, 結マンコ, ずまんこ는 '뒷구멍', "
     "乳首, nipple, nipples는 '꼭지', しごく, jerk off는 '딸 치다', fuck은 '떡치다' 또는 '씨발', "
+    "勃たす, たたしてる는 '세우다'·'세우고 있어', "
     "성적·신체 맥락의 硬くなる, 固まってくる, カチカチ는 '딱딱해지다', "
     "성적 맥락의 イク, イっちゃう, おいく는 상황에 따라 '가버려' 또는 '싸버려', "
-    "イッていいよ, イッてもいいよ는 '싸도 돼', イカせて는 '싸게 해줘'로 번역하세요.\n"
+    "イッていいよ, イッてもいいよ는 '싸도 돼', イカせて는 '싸게 해줘', "
+    "イっちゃいな·성적 맥락의 いっちゃいないほら는 '싸버려, 어서' 또는 '가버려, 어서', "
+    "체력·사정 맥락의 まだ行ける, もっといける는 '더 할 수 있어' 또는 '더 쌀 수 있어'('더 갈 수 있어' 금지), "
+    "ぷっくり는 '빵빵해졌네' 또는 '부풀어 올랐네', くっくっくっ는 '큭큭큭'으로 번역하세요.\n"
+    "- 영어 cum/come(사정) 표현은 시제를 지켜, \"I'm gonna cum\", \"I'm about to cum\"처럼 곧 일어날 일은 '쌀 것 같아', \"I'm cumming\"처럼 지금 일어나는 일은 '싼다'·'싸고 있어', \"I came\"은 '쌌어', \"cum for me\"는 '싸버려'로 번역하세요.\n"
+    "- 원문에 bitch가 호칭으로 나올 때만 '년'을 쓰고, '년아'만 쓰지 말고 붙여 써서 '이년아'로, you stupid bitch처럼 꾸밈말이 붙으면 '이 멍청한 년아'처럼 옮기세요. bitch가 없는 욕(piece of shit, asshole, motherfucker 등)은 '새끼'·'개새끼'처럼 원래 뜻대로 옮기고 '년'으로 바꾸지 마세요.\n"
+    "- 일본어 음성 인식 오인식·동음이의어는 글자 그대로 직역하지 말고 발음과 앞뒤 성적·구어 맥락에 맞춰 보정해 번역하세요. "
+    "예시: パナル는 '뒷구멍', 성적 맥락의 お昼는 '뒷구멍' 또는 '엉덩이', 顧問できてない는 '못 참고 있어', "
+    "ひっくりしてる는 '움찔움찔 떨고 있어', おっぱい下がって는 '가슴 만져줘', いい元는 '좋은 소리', "
+    "どした·なしちゃいます는 '싸다'·'싸버리다', 성적 맥락의 旅行に行った(원래 両方イった)는 '둘 다 가버렸어' 또는 '둘 다 쌌어', "
+    "血をなでいって(원래 ケツ穴でイって)는 '뒷구멍으로 싸버려'로 옮기세요.\n"
+    "- 뭉개져 의미가 없는 외래어 음차(예: アメリトン 등)는 억지로 음차하지 말고 자연스럽게 생략하거나 문맥에 맞게 보정하세요.\n"
     "- 일상 대사나 정중한 인사말은 문맥에 맞게 자연스럽고 정확하게 번역하세요.\n"
     "- 반말과 존댓말은 원문과 이전 자막 맥락의 말투를 일관되게 따르세요. "
     "이전 자막이 반말이거나 친밀한 구어체라면 음성 인식 오타로 어색한 경어(ですよ, ます, おりながら 등)가 섞여 들어와도 문맥에 맞춰 반말로 통일하세요. "
     "거칠거나 친밀한 구어 대사를 임의로 존댓말로 바꾸지 마세요.\n"
-    "- 출력에는 오직 한글과 문장부호만 쓰세요. 영어, 한자, 일본어, 로마자, 대안 나열, 괄호 설명, 'Note:' 같은 주석을 절대 넣지 마세요."
+    "- 받침 유무에 맞는 자연스러운 한국어 조사를 쓰세요('뒤로' O, '뒤으로' X).\n"
+    "- 발음이 뭉개지거나 불명확한 단어가 있어도 'A나 B나 혹은 ~' 식으로 여러 추측 대안을 나열하지 말고 문맥상 가장 자연스러운 한 가지 표현만 고르세요.\n"
+    "- 출력에는 오직 한글과 문장부호만 쓰세요. 영어, 한자, 일본어, 로마자, 바이트 토큰(<0x..>), 대안 나열('혹은', '또는'), 괄호 설명, '(Wait, ...)' 같은 생각·주석을 절대 넣지 마세요."
 )
 TRANSLATION_SYSTEM_PROMPT = (
     os.getenv("TRANSLATION_SYSTEM_PROMPT", "").strip()
@@ -65,15 +80,15 @@ VAD_RMS_THRESHOLD = float(os.getenv("VAD_RMS_THRESHOLD", "0.01"))
 VAD_NOISE_FLOOR_MULTIPLIER = float(os.getenv("VAD_NOISE_FLOOR_MULTIPLIER", "2.5"))
 VAD_NOISE_FLOOR_ALPHA = float(os.getenv("VAD_NOISE_FLOOR_ALPHA", "0.05"))
 VAD_MIN_SPEECH_FRAMES = max(1, int(os.getenv("VAD_MIN_SPEECH_FRAMES", "2")))
-SILENCE_DURATION_SEC = 0.65
+SILENCE_DURATION_SEC = 0.55
 INTERIM_INTERVAL_SEC = float(os.getenv("INTERIM_INTERVAL_SEC", "0.8"))
-MAX_CHUNK_SEC = 7.0
+MAX_CHUNK_SEC = 4.5
 MIN_SPEECH_SEC = 0.35
 MAX_FINAL_QUEUE_SIZE = 2
 
-SEGMENT_NO_SPEECH_PROB_THRESHOLD = 0.6
-SEGMENT_AVG_LOGPROB_THRESHOLD = -1.0
-SEGMENT_COMPRESSION_RATIO_THRESHOLD = 2.4
+SEGMENT_NO_SPEECH_PROB_THRESHOLD = 0.82
+SEGMENT_AVG_LOGPROB_THRESHOLD = -1.45
+SEGMENT_COMPRESSION_RATIO_THRESHOLD = 3.4
 
 PREFERRED_OLLAMA_PREFIXES = (
     "gemma3",
@@ -441,6 +456,42 @@ def _normalize_exact_phrase(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+_ALLOWED_REPEAT_TOKENS = frozenset({
+    "ダメ",
+    "だめ",
+    "行く",
+    "いく",
+    "待って",
+    "まって",
+    "いや",
+    "イヤ",
+    "やめて",
+    "ヤメテ",
+    "好き",
+    "すき",
+})
+_PURE_MOAN_WORD_RE = re.compile(r"^([あぁおぉうぅん])\1+$")
+_MOAN_CHUNK_RE = re.compile(
+    r"(?:^|(?<=[\s、,!！?？。]))"
+    r"(?:[あぁおぉうぅんは][\u30fc〜~ぁぃぅぇぉ]?)"
+    r"(?:[\s、,!！?？]+(?:[あぁおぉうぅんは][\u30fc〜~ぁぃぅぇぉ]?)){2,}"
+    r"(?=[\s、,!！?？。]|$)"
+)
+_LONG_PURE_VOWEL_MOAN_RE = re.compile(
+    r"(?:^|(?<=[\s、,!！?？。]))([あぁおぉうぅん])[あぁおぉうぅんー〜~]{3,}(?=[\s、,!！?？。]|$)"
+)
+_SHORT_WORD_SPAM_RE = re.compile(r"([ぁ-んァ-ヶ]{1,3})(?:[\s、,!！?？]*\1){3,}")
+
+
+def _strip_moan_noise(text: str) -> str:
+    cleaned = _MOAN_CHUNK_RE.sub(" ", text.strip())
+    cleaned = _LONG_PURE_VOWEL_MOAN_RE.sub(" ", cleaned)
+    cleaned = _SHORT_WORD_SPAM_RE.sub(r"\1\1", cleaned)
+    cleaned = re.sub(r"^[\s、,]+|[\s、,]+$", "", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned)
+    return cleaned.strip()
+
+
 def _is_hallucination(text: str) -> bool:
     cleaned = text.strip()
     if not cleaned:
@@ -454,9 +505,16 @@ def _is_hallucination(text: str) -> bool:
     normalized = _normalize_exact_phrase(cleaned)
     if not normalized or normalized in EXACT_HALLUCINATION_PHRASES:
         return True
-    # 동일 구두점/단어 과도 반복 필터
+    if _PURE_MOAN_WORD_RE.fullmatch(normalized):
+        return True
+    # 동일 구두점/단어 과도 반복 필터 (혼합된 단일 대사 단어는 보존)
     tokens = normalized.split()
-    if len(tokens) >= 6 and len(set(tokens)) <= 2:
+    unique_tokens = set(tokens)
+    if len(tokens) >= 6 and len(unique_tokens) <= 2 and all(tokens.count(t) >= 2 for t in unique_tokens):
+        return True
+    if len(tokens) >= 4 and len(unique_tokens) == 1:
+        return True
+    if len(tokens) >= 3 and len(unique_tokens) == 1 and tokens[0] not in _ALLOWED_REPEAT_TOKENS:
         return True
     return False
 
@@ -470,16 +528,30 @@ def _filter_whisper_segments(result: dict[str, Any]) -> str:
     for seg in segments:
         if not isinstance(seg, dict):
             continue
-        no_speech_prob = seg.get("no_speech_prob")
-        if no_speech_prob is not None and float(no_speech_prob) >= SEGMENT_NO_SPEECH_PROB_THRESHOLD:
-            continue
-        avg_logprob = seg.get("avg_logprob")
-        if avg_logprob is not None and float(avg_logprob) < SEGMENT_AVG_LOGPROB_THRESHOLD:
-            continue
-        compression_ratio = seg.get("compression_ratio")
-        if compression_ratio is not None and float(compression_ratio) > SEGMENT_COMPRESSION_RATIO_THRESHOLD:
-            continue
         seg_text = str(seg.get("text") or "").strip()
+        no_speech_prob = seg.get("no_speech_prob")
+        avg_logprob = seg.get("avg_logprob")
+        compression_ratio = seg.get("compression_ratio")
+
+        drop_reason = None
+        if no_speech_prob is not None and float(no_speech_prob) >= SEGMENT_NO_SPEECH_PROB_THRESHOLD:
+            drop_reason = f"no_speech={float(no_speech_prob):.2f}"
+        elif avg_logprob is not None and float(avg_logprob) < SEGMENT_AVG_LOGPROB_THRESHOLD:
+            drop_reason = f"logprob={float(avg_logprob):.2f}"
+        elif compression_ratio is not None and float(compression_ratio) > SEGMENT_COMPRESSION_RATIO_THRESHOLD:
+            drop_reason = f"comp={float(compression_ratio):.2f}"
+        elif (
+            no_speech_prob is not None
+            and avg_logprob is not None
+            and float(no_speech_prob) >= 0.72
+            and float(avg_logprob) < -1.35
+        ):
+            drop_reason = f"combo(ns={float(no_speech_prob):.2f},lp={float(avg_logprob):.2f})"
+
+        if drop_reason:
+            if seg_text:
+                _diag_log(f"whisper seg dropped ({drop_reason}): {seg_text[:60]}")
+            continue
         if seg_text:
             kept.append(seg_text)
 
@@ -634,6 +706,10 @@ def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
     kwargs: dict[str, Any] = {
         "path_or_hf_repo": _select_whisper_model(lang_code),
         "condition_on_previous_text": False,
+        "temperature": (0.0, 0.2),
+        "compression_ratio_threshold": SEGMENT_COMPRESSION_RATIO_THRESHOLD,
+        "logprob_threshold": SEGMENT_AVG_LOGPROB_THRESHOLD,
+        "no_speech_threshold": SEGMENT_NO_SPEECH_PROB_THRESHOLD,
         "verbose": False,
     }
     if lang_code:
@@ -643,7 +719,7 @@ def _transcribe_sync(audio_f32: np.ndarray, lang_code: str | None) -> str:
 
 
 _TRANSLATION_SPLIT_RE = re.compile(
-    r"\s*\(\s*(?:또는|직역|의역|속어|문맥|참고|note\b|literal|meaning|context)|"
+    r"\s*\(\s*(?:또는|직역|의역|속어|문맥|참고|상황에\s*따라|원문|note\b|wait\b|actually\b|literal|meaning|context)|"
     r"\s*(?:note|참고)\s*[:：]|\s*->|\s*→|\s+or\s+|(?<!\d)/(?!\d)",
     re.IGNORECASE,
 )
@@ -655,18 +731,43 @@ _KO_THEN_LATIN_RE = re.compile(r"[가-힣][a-zA-Z]+")
 _LATIN_WORD_RE = re.compile(r"[a-zA-Z]{2,}")
 _LONG_MARK_RE = re.compile(r"([〜ー~])\1{2,}")
 _REPEAT_KANA_VOWEL_RE = re.compile(r"([あいうえおぁぃぅぇぉアイウエオァィゥェォ])\1{4,}")
+_REPEAT_INTERJECTION_RE = re.compile(r"([ぁ-んァ-ヶ]{1,2}[ー〜~]?)(?:[、,\s]+\1){3,}")
 _OUT_CHOONPU_RE = re.compile(r"ー+")
 _OUT_MULTI_TILDE_RE = re.compile(r"~{3,}")
+_BYTE_TOKEN_SEQ_RE = re.compile(r"(?:<0x[0-9A-Fa-f]{2}>)+")
+_STRAY_BYTE_TOKEN_RE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
+_ALT_LISTING_RE = re.compile(
+    r"(?:^|\s)(?:혹은|또는)(?=\s|$)|[가-힣]{1,6}이나\s+[가-힣]{1,6}이나|[가-힣]{1,6}거나\s+[가-힣]{1,6}거나"
+)
+_ORIG_ALT_CONJ_RE = re.compile(r"(?:あるいは|それとも|または|もしくは|\bor\b)", re.IGNORECASE)
+_LEADING_NOISE_TAG_RE = re.compile(
+    r"^(?:BGM|音楽|♪|♫|♬)(?:[\s,、!！]+(?:BGM|音楽|♪|♫|♬))*\s+",
+    re.IGNORECASE,
+)
+
+
+def _decode_byte_tokens(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        hex_bytes = re.findall(r"<0x([0-9A-Fa-f]{2})>", match.group(0))
+        try:
+            return bytes(int(h, 16) for h in hex_bytes).decode("utf-8", errors="ignore")
+        except Exception:
+            return ""
+
+    return _BYTE_TOKEN_SEQ_RE.sub(_replace, text)
 
 
 def _normalize_translation_input(text: str) -> str:
-    normalized = _LONG_MARK_RE.sub(r"\1\1", text)
-    return _REPEAT_KANA_VOWEL_RE.sub(r"\1\1\1", normalized)
+    normalized = _LEADING_NOISE_TAG_RE.sub("", text.strip())
+    normalized = _LONG_MARK_RE.sub(r"\1\1", normalized)
+    normalized = _REPEAT_KANA_VOWEL_RE.sub(r"\1\1\1", normalized)
+    return _REPEAT_INTERJECTION_RE.sub(r"\1, \1", normalized)
 
 
 def _clean_translation(text: str) -> str:
+    decoded = _decode_byte_tokens(text)
     first_line = ""
-    for line in text.splitlines():
+    for line in decoded.splitlines():
         stripped = line.strip()
         if stripped:
             first_line = stripped
@@ -697,6 +798,18 @@ def _has_foreign_leak(translated: str, src_lang: str, original: str = "") -> boo
         return True
     orig_words = {w.lower() for w in _LATIN_WORD_RE.findall(original)}
     return any(w.lower() not in orig_words for w in latin_words)
+
+
+def _needs_translation_retry(translated: str, src_lang: str, original: str = "") -> bool:
+    if not translated:
+        return False
+    if _STRAY_BYTE_TOKEN_RE.search(translated):
+        return True
+    if _has_foreign_leak(translated, src_lang, original):
+        return True
+    if _ALT_LISTING_RE.search(translated) and not _ORIG_ALT_CONJ_RE.search(original):
+        return True
+    return False
 
 
 def _is_local_ollama_url(url: str) -> bool:
@@ -804,7 +917,7 @@ async def translate_to_korean(
 
     context_block = ""
     if context_lines:
-        joined = "\n".join(f"- {line}" for line in context_lines[-3:])
+        joined = "\n".join(f"- {line}" for line in context_lines[-5:])
         context_block = f"이전 자막 맥락(참고용, 말투 일관성 유지에 활용하고 번역 결과에 포함하지 말 것):\n{joined}\n\n"
 
     system_prompt = (
@@ -842,7 +955,7 @@ async def translate_to_korean(
         data = resp.json()
         raw_content = (data.get("message") or {}).get("content") or ""
         translated = _clean_translation(raw_content)
-        if allow_leak_retry and _has_foreign_leak(translated, src_lang, text):
+        if allow_leak_retry and _needs_translation_retry(translated, src_lang, text):
             leak_payload = {
                 **payload,
                 "options": {**payload["options"], "temperature": 0.3},
@@ -853,8 +966,8 @@ async def translate_to_korean(
                     {
                         "role": "user",
                         "content": (
-                            "방금 출력에 한국어 외 문자(영어, 한자, 일본어)나 설명·대안이 섞였습니다. "
-                            "오직 순수 한글과 기본 문장부호만 사용해 최종 자막 한 문장만 다시 출력하세요."
+                            "방금 출력에 한국어 외 문자, 바이트 토큰(<0x..>), 괄호 설명, 또는 여러 대안 나열('혹은', '또는')이 섞였습니다. "
+                            "문맥에 가장 자연스러운 순수 한국어 최종 자막 한 문장만 다시 출력하세요."
                         ),
                     },
                 ],
@@ -863,9 +976,9 @@ async def translate_to_korean(
                 retry_resp = await _post_ollama_chat(leak_payload, timeout=12.0)
                 retry_data = retry_resp.json()
                 retried = _clean_translation((retry_data.get("message") or {}).get("content") or "")
-                if retried and not _has_foreign_leak(retried, src_lang, text):
+                if retried and not _needs_translation_retry(retried, src_lang, text):
                     return retried
-                if retried and not _CJK_OR_KANA_RE.search(retried):
+                if retried and not _CJK_OR_KANA_RE.search(retried) and not _STRAY_BYTE_TOKEN_RE.search(retried):
                     return retried
             except Exception:
                 pass
@@ -1058,7 +1171,8 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
         whisper_ms = int((time.monotonic() - t_whisper0) * 1000)
         relay_diag["lastWhisperAt"] = time.strftime("%H:%M:%S")
 
-        if _is_hallucination(raw_text):
+        cleaned_raw = _strip_moan_noise(raw_text)
+        if not cleaned_raw or _is_hallucination(cleaned_raw):
             if raw_text.strip():
                 _record_caption_event(
                     lang=job_src_lang,
@@ -1071,6 +1185,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
                     translate_ms=0,
                 )
             return
+        raw_text = cleaned_raw
 
         if not active_ollama_model:
             ollama_connected, active_ollama_model, _ = await detect_ollama_model(requested_ollama_model)
@@ -1119,7 +1234,7 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
 
         if is_final and not warn_msg and translated:
             context_history.append(f"{raw_text} (한국어: {translated})")
-            if len(context_history) > 3:
+            if len(context_history) > 5:
                 context_history.pop(0)
 
         relay_diag["lastCaptionText"] = translated
