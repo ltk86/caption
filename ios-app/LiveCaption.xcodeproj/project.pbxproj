@@ -14,6 +14,7 @@
 		3C496F0D48CAE6C1DDB523A8 /* BroadcastPickerRepresentable.swift in Sources */ = {isa = PBXBuildFile; fileRef = D35552D7F7001983FAC0D9CE /* BroadcastPickerRepresentable.swift */; };
 		502CA66FFA908611C21AD110 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 469DA3974B0021997A16517C /* ContentView.swift */; };
 		551AE1B486B661707C61769A /* CaptionConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE95E704511E6DB2CFA8BF8A /* CaptionConfig.swift */; };
+		8A774225F9E95D09223F972E /* BrowserPlayerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B53A8A62D7BD5E1C92A98761 /* BrowserPlayerView.swift */; };
 		AD4BBA6E28EF2229328F558D /* BroadcastExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E3DDB302AE8FD39037E96089 /* BroadcastExtension.appex */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		C1F70102FAB9D141941FEF3A /* LiveCaptionApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = C5C85945DDCD7F9E9E4AFE91 /* LiveCaptionApp.swift */; };
 		E32AB374742E46735C62867C /* CaptionConfig.swift in Sources */ = {isa = PBXBuildFile; fileRef = CE95E704511E6DB2CFA8BF8A /* CaptionConfig.swift */; };
@@ -54,6 +55,7 @@
 		823A1363E0BB54D9A86676F0 /* CaptionWebSocketClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptionWebSocketClient.swift; sourceTree = "<group>"; };
 		8AEEC8B1B38FC5BB2EE669DB /* AudioResampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioResampler.swift; sourceTree = "<group>"; };
 		92438EDA95F4F1EF49AEF464 /* Secrets.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Secrets.xcconfig; sourceTree = "<group>"; };
+		B53A8A62D7BD5E1C92A98761 /* BrowserPlayerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserPlayerView.swift; sourceTree = "<group>"; };
 		C5C85945DDCD7F9E9E4AFE91 /* LiveCaptionApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveCaptionApp.swift; sourceTree = "<group>"; };
 		CE95E704511E6DB2CFA8BF8A /* CaptionConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptionConfig.swift; sourceTree = "<group>"; };
 		D35552D7F7001983FAC0D9CE /* BroadcastPickerRepresentable.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BroadcastPickerRepresentable.swift; sourceTree = "<group>"; };
@@ -67,6 +69,7 @@
 			children = (
 				17B7F63AC25301D760A01EC8 /* Assets.xcassets */,
 				D35552D7F7001983FAC0D9CE /* BroadcastPickerRepresentable.swift */,
+				B53A8A62D7BD5E1C92A98761 /* BrowserPlayerView.swift */,
 				823A1363E0BB54D9A86676F0 /* CaptionWebSocketClient.swift */,
 				469DA3974B0021997A16517C /* ContentView.swift */,
 				3AD5145FAD61F8D86FA36DE5 /* Info.plist */,
@@ -219,6 +222,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3C496F0D48CAE6C1DDB523A8 /* BroadcastPickerRepresentable.swift in Sources */,
+				8A774225F9E95D09223F972E /* BrowserPlayerView.swift in Sources */,
 				551AE1B486B661707C61769A /* CaptionConfig.swift in Sources */,
 				14DC67BEACA1890C987D7863 /* CaptionWebSocketClient.swift in Sources */,
 				502CA66FFA908611C21AD110 /* ContentView.swift in Sources */,

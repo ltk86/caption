@@ -74,6 +74,12 @@ final class OverlayPanel: NSPanel {
     }
 }
 
+final class HoverBarButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+}
+
 final class OverlayContentView: NSView {
     private static let maxVisibleEntries = 2
 
@@ -109,11 +115,19 @@ final class OverlayContentView: NSView {
         didSet {
             if clickThrough {
                 isHoveringHandle = false
+                isHoveringWindow = false
                 activeResizeEdge = []
+                updateHoverBarVisibility(animated: false)
             }
             needsDisplay = true
         }
     }
+
+    var onToggleStartStop: (() -> Void)?
+    var onAdjustFontSize: ((Double) -> Void)?
+    var onRequestLanguageMenu: ((NSView) -> Void)?
+    var onBuildSettingsMenu: (() -> NSMenu)?
+    var onHideOverlay: (() -> Void)?
 
     private var trackingAreaRef: NSTrackingArea?
     private var activeResizeEdge: ResizeEdge = []
@@ -125,6 +139,36 @@ final class OverlayContentView: NSView {
                 needsDisplay = true
             }
         }
+    }
+    private var isHoveringWindow: Bool = false {
+        didSet {
+            if oldValue != isHoveringWindow {
+                updateHoverBarVisibility(animated: true)
+                needsDisplay = true
+            }
+        }
+    }
+    private var isPopupMenuOpen: Bool = false
+
+    private let hoverBarView = NSView()
+    private let playPauseButton = HoverBarButton()
+    private let languageButton = HoverBarButton()
+    private let fontDecreaseButton = HoverBarButton()
+    private let fontIncreaseButton = HoverBarButton()
+    private let settingsButton = HoverBarButton()
+    private let hideButton = HoverBarButton()
+
+    private var isControlRunning: Bool = false
+    private var shortLanguageLabel: String = "영어"
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setupHoverBar()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
 
     override var isFlipped: Bool { true }
@@ -147,6 +191,204 @@ final class OverlayContentView: NSView {
         )
         addTrackingArea(area)
         trackingAreaRef = area
+    }
+
+    override func layout() {
+        super.layout()
+        layoutHoverBar()
+    }
+
+    private func setupHoverBar() {
+        hoverBarView.wantsLayer = true
+        hoverBarView.layer?.backgroundColor = NSColor(red: 20/255, green: 22/255, blue: 32/255, alpha: 0.90).cgColor
+        hoverBarView.layer?.cornerRadius = 14.0
+        hoverBarView.layer?.borderWidth = 1.0
+        hoverBarView.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        hoverBarView.isHidden = true
+        hoverBarView.alphaValue = 0.0
+
+        configureIconButton(playPauseButton, symbolName: "play.fill", toolTip: "자막 시작 / 중지", action: #selector(handlePlayPauseTapped))
+        configureTextButton(languageButton, title: "\(shortLanguageLabel) ▾", toolTip: "원본 언어 변경", action: #selector(handleLanguageTapped))
+        configureTextButton(fontDecreaseButton, title: "A-", toolTip: "글자 작게 (-2pt)", action: #selector(handleFontDecreaseTapped))
+        configureTextButton(fontIncreaseButton, title: "A+", toolTip: "글자 크게 (+2pt)", action: #selector(handleFontIncreaseTapped))
+        configureIconButton(settingsButton, symbolName: "slider.horizontal.3", toolTip: "자막·투명도·서버 설정", action: #selector(handleSettingsTapped))
+        configureIconButton(hideButton, symbolName: "xmark", toolTip: "자막 창 숨기기", action: #selector(handleHideTapped))
+
+        for button in [playPauseButton, languageButton, fontDecreaseButton, fontIncreaseButton, settingsButton, hideButton] {
+            hoverBarView.addSubview(button)
+        }
+        addSubview(hoverBarView)
+        updateControlState(isRunning: false, shortLanguageLabel: shortLanguageLabel)
+        layoutHoverBar()
+    }
+
+    private func configureIconButton(_ button: HoverBarButton, symbolName: String, toolTip: String, action: Selector) {
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
+        button.imagePosition = .imageOnly
+        button.target = self
+        button.action = action
+        button.toolTip = toolTip
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: toolTip) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            button.image = img.withSymbolConfiguration(cfg)
+        }
+        button.contentTintColor = .white
+    }
+
+    private func configureTextButton(_ button: HoverBarButton, title: String, toolTip: String, action: Selector) {
+        button.bezelStyle = .regularSquare
+        button.isBordered = false
+        button.target = self
+        button.action = action
+        button.toolTip = toolTip
+        button.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        button.contentTintColor = .white
+        setButtonTitle(button, title: title, color: .white)
+    }
+
+    private func setButtonTitle(_ button: HoverBarButton, title: String, color: NSColor) {
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+            .foregroundColor: color,
+        ]
+        button.attributedTitle = NSAttributedString(string: title, attributes: attrs)
+    }
+
+    private func layoutHoverBar() {
+        let barHeight: CGFloat = 28.0
+        let paddingX: CGFloat = 6.0
+        let spacing: CGFloat = 4.0
+
+        languageButton.sizeToFit()
+        let langWidth = max(48.0, ceil(languageButton.frame.width) + 8.0)
+
+        let widths: [(HoverBarButton, CGFloat)] = [
+            (playPauseButton, 26.0),
+            (languageButton, langWidth),
+            (fontDecreaseButton, 26.0),
+            (fontIncreaseButton, 26.0),
+            (settingsButton, 26.0),
+            (hideButton, 24.0),
+        ]
+
+        let totalContentWidth = widths.reduce(0.0) { $0 + $1.1 } + spacing * CGFloat(widths.count - 1)
+        let barWidth = totalContentWidth + paddingX * 2.0
+
+        let barX: CGFloat
+        if bounds.width >= barWidth + 20.0 {
+            barX = bounds.width - barWidth - 10.0
+        } else {
+            barX = max(4.0, (bounds.width - barWidth) / 2.0)
+        }
+        hoverBarView.frame = NSRect(x: barX, y: 8.0, width: min(barWidth, max(120.0, bounds.width - 8.0)), height: barHeight)
+
+        var cursorX = paddingX
+        for (button, width) in widths {
+            button.frame = NSRect(x: cursorX, y: 2.0, width: width, height: barHeight - 4.0)
+            cursorX += width + spacing
+        }
+    }
+
+    func updateControlState(isRunning: Bool, shortLanguageLabel: String) {
+        self.isControlRunning = isRunning
+        self.shortLanguageLabel = shortLanguageLabel
+
+        let symbol = isRunning ? "pause.fill" : "play.fill"
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: isRunning ? "중지" : "시작") {
+            let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+            playPauseButton.image = img.withSymbolConfiguration(cfg)
+        }
+        playPauseButton.contentTintColor = isRunning
+            ? NSColor(red: 0.35, green: 0.90, blue: 0.56, alpha: 1.0)
+            : .white
+        playPauseButton.toolTip = isRunning ? "자막 중지" : "자막 시작"
+
+        setButtonTitle(languageButton, title: "\(shortLanguageLabel) ▾", color: .white)
+        layoutHoverBar()
+    }
+
+    func presentPopupMenu(_ menu: NSMenu, anchoredTo view: NSView) {
+        isPopupMenuOpen = true
+        let anchorPoint = NSPoint(x: 0.0, y: view.bounds.height + 4.0)
+        menu.popUp(positioning: nil, at: anchorPoint, in: view)
+        isPopupMenuOpen = false
+
+        let inside = isMouseCurrentlyInside()
+        if isHoveringWindow != inside {
+            isHoveringWindow = inside
+        }
+        if !inside {
+            isHoveringHandle = false
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func isMouseCurrentlyInside() -> Bool {
+        guard let win = window else { return false }
+        let winPoint = win.convertPoint(fromScreen: NSEvent.mouseLocation)
+        let localPoint = convert(winPoint, from: nil)
+        return bounds.contains(localPoint)
+    }
+
+    private func updateHoverBarVisibility(animated: Bool) {
+        let shouldShow = !clickThrough && (isHoveringWindow || isPopupMenuOpen)
+        if shouldShow {
+            hoverBarView.isHidden = false
+            if animated {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.15
+                    hoverBarView.animator().alphaValue = 1.0
+                }
+            } else {
+                hoverBarView.alphaValue = 1.0
+            }
+        } else {
+            if animated {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.18
+                    hoverBarView.animator().alphaValue = 0.0
+                }, completionHandler: { [weak self] in
+                    guard let self = self else { return }
+                    if !self.isHoveringWindow && !self.isPopupMenuOpen {
+                        self.hoverBarView.isHidden = true
+                    }
+                })
+            } else {
+                hoverBarView.alphaValue = 0.0
+                hoverBarView.isHidden = true
+            }
+        }
+    }
+
+    @objc private func handlePlayPauseTapped() {
+        onToggleStartStop?()
+    }
+
+    @objc private func handleLanguageTapped() {
+        onRequestLanguageMenu?(languageButton)
+    }
+
+    @objc private func handleFontDecreaseTapped() {
+        onAdjustFontSize?(-2.0)
+    }
+
+    @objc private func handleFontIncreaseTapped() {
+        onAdjustFontSize?(2.0)
+    }
+
+    @objc private func handleSettingsTapped() {
+        guard let menu = onBuildSettingsMenu?() else { return }
+        presentPopupMenu(menu, anchoredTo: settingsButton)
+    }
+
+    @objc private func handleHideTapped() {
+        onHideOverlay?()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard !clickThrough else { return nil }
+        return onBuildSettingsMenu?()
     }
 
     // MARK: - Resize & Drag
@@ -178,8 +420,16 @@ final class OverlayContentView: NSView {
         }
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        guard !clickThrough else { return }
+        isHoveringWindow = true
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard !clickThrough else { return }
+        if !isHoveringWindow {
+            isHoveringWindow = true
+        }
         let localPoint = convert(event.locationInWindow, from: nil)
         let edge = detectResizeEdge(at: localPoint)
         isHoveringHandle = (localPoint.x >= bounds.width - 22 && localPoint.y >= bounds.height - 22)
@@ -187,7 +437,11 @@ final class OverlayContentView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
+        if isPopupMenuOpen || isMouseCurrentlyInside() {
+            return
+        }
         isHoveringHandle = false
+        isHoveringWindow = false
         NSCursor.arrow.set()
     }
 
@@ -252,10 +506,20 @@ final class OverlayContentView: NSView {
         NSColor.clear.setFill()
         bounds.fill()
 
-        if backgroundOpacity > 0.001 {
+        let activeHover = !clickThrough && (isHoveringWindow || isPopupMenuOpen)
+        let effectiveBgOpacity = activeHover ? max(backgroundOpacity, 0.25) : backgroundOpacity
+
+        if effectiveBgOpacity > 0.001 {
             let backgroundPath = NSBezierPath(roundedRect: bounds, xRadius: 14.0, yRadius: 14.0)
-            NSColor.black.withAlphaComponent(backgroundOpacity).setFill()
+            NSColor.black.withAlphaComponent(effectiveBgOpacity).setFill()
             backgroundPath.fill()
+        }
+
+        if activeHover {
+            let borderPath = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 13.5, yRadius: 13.5)
+            NSColor.white.withAlphaComponent(0.18).setStroke()
+            borderPath.lineWidth = 1.0
+            borderPath.stroke()
         }
 
         if !clickThrough {

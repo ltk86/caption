@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-private enum AppPalette {
+enum AppPalette {
     static let bg = Color(red: 9/255, green: 10/255, blue: 15/255)
     static let card = Color(red: 20/255, green: 22/255, blue: 30/255)
     static let cardStroke = Color.white.opacity(0.08)
@@ -23,9 +23,13 @@ struct ContentView: View {
     @AppStorage("caption_src_lang") private var srcLang: String = CaptionConfig.srcLang
     @AppStorage("pip_font_size") private var pipFontSizeRaw: String = PiPFontSize.medium.rawValue
     @AppStorage("pip_show_original") private var pipShowOriginal: Bool = false
+    @AppStorage("overlay_bg_opacity") private var overlayBgOpacity: Double = 0.55
+    @AppStorage("overlay_text_opacity") private var overlayTextOpacity: Double = 1.0
+    @AppStorage("overlay_bottom_padding") private var overlayBottomPadding: Double = 28.0
 
     @State private var showSettings: Bool = false
     @State private var showHistory: Bool = false
+    @State private var showBrowser: Bool = false
     @State private var copiedToast: Bool = false
 
     private var selectedFontSize: PiPFontSize {
@@ -110,6 +114,9 @@ struct ContentView: View {
                 srcLang: $srcLang,
                 pipFontSizeRaw: $pipFontSizeRaw,
                 pipShowOriginal: $pipShowOriginal,
+                overlayBgOpacity: $overlayBgOpacity,
+                overlayTextOpacity: $overlayTextOpacity,
+                overlayBottomPadding: $overlayBottomPadding,
                 languageOptions: languageOptions,
                 wsClient: wsClient
             )
@@ -118,6 +125,21 @@ struct ContentView: View {
         .sheet(isPresented: $showHistory) {
             CaptionHistorySheet(wsClient: wsClient)
                 .preferredColorScheme(.dark)
+        }
+        .fullScreenCover(isPresented: $showBrowser) {
+            BrowserPlayerView(
+                wsClient: wsClient,
+                wsUrl: $wsUrl,
+                token: $token,
+                srcLang: $srcLang,
+                pipFontSizeRaw: $pipFontSizeRaw,
+                pipShowOriginal: $pipShowOriginal,
+                overlayBgOpacity: $overlayBgOpacity,
+                overlayTextOpacity: $overlayTextOpacity,
+                overlayBottomPadding: $overlayBottomPadding,
+                languageOptions: languageOptions
+            )
+            .preferredColorScheme(.dark)
         }
     }
 
@@ -395,23 +417,47 @@ struct ContentView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                pipManager.togglePiP()
+                if pipManager.isPiPActive {
+                    pipManager.stopPiP()
+                }
+                showBrowser = true
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: pipManager.isPiPActive ? "pip.exit" : "pip.enter")
+                    Image(systemName: "safari.fill")
                         .font(.system(size: 16, weight: .semibold))
-                    Text(pipManager.isPiPActive ? "PIP 닫기" : "2단계 · PIP 띄우기")
+                    Text("2단계 · 내장 브라우저로 보기")
                         .font(.headline)
                 }
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 16)
-                .background(
-                    pipManager.isPiPActive
-                    ? Color(red: 0.16, green: 0.62, blue: 0.42)
-                    : AppPalette.accent
-                )
+                .background(AppPalette.accent)
                 .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                pipManager.togglePiP()
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: pipManager.isPiPActive ? "pip.exit" : "pip.enter")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text(pipManager.isPiPActive ? "PIP 닫기" : "외부 앱용 PIP 띄우기")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundColor(pipManager.isPiPActive ? AppPalette.green : .white.opacity(0.85))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 13)
+                .background(pipManager.isPiPActive ? AppPalette.green.opacity(0.14) : AppPalette.card)
+                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .stroke(
+                            pipManager.isPiPActive ? AppPalette.green.opacity(0.45) : AppPalette.cardStroke,
+                            lineWidth: 1
+                        )
+                )
             }
             .buttonStyle(.plain)
         }
@@ -431,13 +477,16 @@ struct ContentView: View {
     }
 }
 
-private struct SettingsSheet: View {
+struct SettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @Binding var wsUrl: String
     @Binding var token: String
     @Binding var srcLang: String
     @Binding var pipFontSizeRaw: String
     @Binding var pipShowOriginal: Bool
+    @Binding var overlayBgOpacity: Double
+    @Binding var overlayTextOpacity: Double
+    @Binding var overlayBottomPadding: Double
     let languageOptions: [(label: String, code: String)]
     @ObservedObject var wsClient: CaptionWebSocketClient
 
@@ -454,6 +503,39 @@ private struct SettingsSheet: View {
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("배경 투명도")
+                            Spacer()
+                            Text(overlayBgOpacity <= 0.01 ? "투명" : "\(Int((overlayBgOpacity * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.gray)
+                        }
+                        Slider(value: $overlayBgOpacity, in: 0.0...0.90, step: 0.05)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("글자 투명도")
+                            Spacer()
+                            Text("\(Int((overlayTextOpacity * 100).rounded()))%")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.gray)
+                        }
+                        Slider(value: $overlayTextOpacity, in: 0.40...1.0, step: 0.05)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("하단 위치")
+                            Spacer()
+                            Text("\(Int(overlayBottomPadding.rounded()))pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundColor(.gray)
+                        }
+                        Slider(value: $overlayBottomPadding, in: 8.0...140.0, step: 4.0)
+                    }
 
                     Toggle("원문 함께 보기", isOn: $pipShowOriginal)
                 }

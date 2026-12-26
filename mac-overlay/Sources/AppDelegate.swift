@@ -99,6 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         setupAudioAndWebSocketCallbacks()
+        setupOverlayHoverCallbacks()
         setupStatusBarMenu()
 
         overlayPanel.orderFrontRegardless()
@@ -215,6 +216,128 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlayPanel.overlayView.statusMessage = captionStore.effectiveStatus
     }
 
+    // MARK: - Overlay Hover Callbacks
+
+    private func setupOverlayHoverCallbacks() {
+        let overlayView = overlayPanel.overlayView
+
+        overlayView.onToggleStartStop = { [weak self] in
+            self?.handleToggleStartStop()
+        }
+
+        overlayView.onAdjustFontSize = { [weak self] delta in
+            guard let self = self else { return }
+            self.applyFontSize(self.settings.fontSize + delta)
+        }
+
+        overlayView.onRequestLanguageMenu = { [weak self] anchorView in
+            guard let self = self else { return }
+            let menu = self.buildLanguagePopupMenu()
+            self.overlayPanel.overlayView.presentPopupMenu(menu, anchoredTo: anchorView)
+        }
+
+        overlayView.onBuildSettingsMenu = { [weak self] in
+            guard let self = self else { return NSMenu() }
+            return self.buildOverlaySettingsPopupMenu()
+        }
+
+        overlayView.onHideOverlay = { [weak self] in
+            self?.handleToggleOverlayVisibility()
+        }
+    }
+
+    private func shortLanguageLabel(for code: String) -> String {
+        let lower = code.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.hasPrefix("ja") { return "일본어" }
+        if lower.hasPrefix("en") { return "영어" }
+        if lower.hasPrefix("ko") { return "한국어" }
+        if lower.hasPrefix("zh") { return "중국어" }
+        if lower.hasPrefix("es") { return "스페인어" }
+        if lower.hasPrefix("fr") { return "프랑스어" }
+        if lower.hasPrefix("de") { return "독일어" }
+        let prefix = code.split(separator: "-").first.map(String.init) ?? code
+        return prefix.isEmpty ? "언어" : prefix.uppercased()
+    }
+
+    private func buildLanguagePopupMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        populateLanguageMenu(menu)
+        return menu
+    }
+
+    private func buildOverlaySettingsPopupMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let statusTitle = isRunning ? "상태: 실행 중 (\(settings.srcLang))" : "상태: 중지됨"
+        let statusItem = NSMenuItem(title: statusTitle, action: nil, keyEquivalent: "")
+        statusItem.isEnabled = false
+        menu.addItem(statusItem)
+
+        menu.addItem(.separator())
+
+        let fontSlider = MenuSliderView(
+            title: "글자 크기",
+            minValue: AppSettings.minFontSize,
+            maxValue: AppSettings.maxFontSize,
+            initialValue: settings.fontSize,
+            formatter: { "\(Int($0.rounded())) pt" }
+        )
+        fontSlider.onValueChanged = { [weak self] newValue in
+            self?.applyFontSize(newValue)
+        }
+        let fontSliderItem = NSMenuItem()
+        fontSliderItem.view = fontSlider
+        menu.addItem(fontSliderItem)
+
+        let opacitySlider = MenuSliderView(
+            title: "배경 불투명도",
+            minValue: 0,
+            maxValue: 100,
+            initialValue: (settings.backgroundOpacity * 100.0).rounded(),
+            formatter: { "\(Int($0.rounded()))%" }
+        )
+        opacitySlider.onValueChanged = { [weak self] percent in
+            self?.applyBackgroundOpacity(percent / 100.0)
+        }
+        let opacitySliderItem = NSMenuItem()
+        opacitySliderItem.view = opacitySlider
+        menu.addItem(opacitySliderItem)
+
+        menu.addItem(.separator())
+
+        let showOrig = NSMenuItem(title: "원문 같이 보기", action: #selector(handleToggleShowOriginal), keyEquivalent: "")
+        showOrig.target = self
+        showOrig.state = settings.showOriginal ? .on : .off
+        menu.addItem(showOrig)
+
+        let clickThrough = NSMenuItem(title: "클릭 통과 (창 뒤 클릭 허용)", action: #selector(handleToggleClickThrough), keyEquivalent: "")
+        clickThrough.target = self
+        clickThrough.state = settings.clickThrough ? .on : .off
+        menu.addItem(clickThrough)
+
+        let clearItem = NSMenuItem(title: "자막 기록 지우기", action: #selector(handleClearCaptions), keyEquivalent: "")
+        clearItem.target = self
+        menu.addItem(clearItem)
+
+        let settingsItem = NSMenuItem(title: "서버·비밀번호 설정...", action: #selector(handleOpenSettings), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        menu.addItem(.separator())
+
+        let hideItem = NSMenuItem(title: "오버레이 창 숨기기", action: #selector(handleToggleOverlayVisibility), keyEquivalent: "")
+        hideItem.target = self
+        menu.addItem(hideItem)
+
+        let quitItem = NSMenuItem(title: "종료", action: #selector(handleQuit), keyEquivalent: "")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        return menu
+    }
+
     // MARK: - Status Bar Menu
 
     private func setupStatusBarMenu() {
@@ -325,7 +448,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildLanguageMenu() {
-        languageSubmenu.removeAllItems()
+        populateLanguageMenu(languageSubmenu)
+    }
+
+    private func populateLanguageMenu(_ targetMenu: NSMenu) {
+        targetMenu.removeAllItems()
         let current = settings.srcLang
         var foundCurrent = false
 
@@ -337,11 +464,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 item.state = .on
                 foundCurrent = true
             }
-            languageSubmenu.addItem(item)
+            targetMenu.addItem(item)
         }
 
         if !foundCurrent {
-            languageSubmenu.addItem(.separator())
+            targetMenu.addItem(.separator())
             let customCurrent = NSMenuItem(
                 title: "사용자 지정 (\(current))",
                 action: #selector(handleSelectLanguage(_:)),
@@ -350,17 +477,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             customCurrent.target = self
             customCurrent.representedObject = current
             customCurrent.state = .on
-            languageSubmenu.addItem(customCurrent)
+            targetMenu.addItem(customCurrent)
         }
 
-        languageSubmenu.addItem(.separator())
+        targetMenu.addItem(.separator())
         let customInput = NSMenuItem(
             title: "직접 입력...",
             action: #selector(handleCustomLanguageInput),
             keyEquivalent: ""
         )
         customInput.target = self
-        languageSubmenu.addItem(customInput)
+        targetMenu.addItem(customInput)
     }
 
     private func buildFontSizeSubmenu() {
@@ -451,6 +578,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clickThroughMenuItem.state = settings.clickThrough ? .on : .off
         autoStartMenuItem.state = settings.autoStart ? .on : .off
         toggleOverlayMenuItem.state = overlayPanel.isVisible ? .on : .off
+        overlayPanel.overlayView.updateControlState(
+            isRunning: isRunning,
+            shortLanguageLabel: shortLanguageLabel(for: settings.srcLang)
+        )
 
         rebuildLanguageMenu()
     }
@@ -460,6 +591,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlayPanel.overlayView.fontSize = CGFloat(settings.fontSize)
         let currentFontInt = Int(settings.fontSize.rounded())
         fontSizeMenuItem.title = "글자 크기 (\(currentFontInt) pt)"
+        fontSizeSliderView.setValue(settings.fontSize)
         for item in fontSizeSubmenu.items where item.tag > 0 {
             item.state = (item.tag == currentFontInt) ? .on : .off
         }
@@ -470,6 +602,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overlayPanel.overlayView.backgroundOpacity = CGFloat(settings.backgroundOpacity)
         let percent = Int((settings.backgroundOpacity * 100.0).rounded())
         opacityMenuItem.title = "배경 불투명도 (\(percent)%)"
+        opacitySliderView.setValue(Double(percent))
         for item in opacitySubmenu.items where item.action == #selector(handleSelectOpacityPreset(_:)) {
             item.state = (item.tag == percent) ? .on : .off
         }

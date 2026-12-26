@@ -8,6 +8,8 @@
     <string>CaptionOverlay</string>
     <key>CFBundleExecutable</key>
     <string>CaptionOverlay</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.caption.overlay</string>
     <key>CFBundleInfoDictionaryVersion</key>
